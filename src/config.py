@@ -41,8 +41,9 @@ class Settings(BaseSettings):
     )
     sentry_dsn: str | None = Field(default=None, alias="SENTRY_DSN")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
-    erp_username: str = Field(default="2520090104", alias="ERP_USERNAME")
+    erp_username: str = Field(default="", alias="ERP_USERNAME")
     erp_password: SecretStr = Field(default=SecretStr(""), alias="ERP_PASSWORD")
+    spark_chat_courses: str = Field(default="", alias="SPARK_CHAT_COURSES")
     telegram_user_rate_limit_rps: float = Field(default=1.0, alias="TELEGRAM_USER_RATE_LIMIT_RPS")
     telegram_group_rate_limit_rpm: float = Field(
         default=20.0, alias="TELEGRAM_GROUP_RATE_LIMIT_RPM"

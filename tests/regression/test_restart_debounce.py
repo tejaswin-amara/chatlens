@@ -297,20 +297,10 @@ async def test_debounce_first_boot_no_prior_record(mock_daemon_settings):
 
 
 def test_debounce_delta_mathematical_precision_sweep():
-    """Parametric test sweeping delta float boundaries around 900.0s."""
-    t0 = 1000000.0
+    """Parametric sweep around 900.0s on src.main.should_send_startup_notify."""
+    from src.main import should_send_startup_notify
 
-    def evaluate(delta: float) -> bool:
-        now_ts = t0 + delta
-        last_notify = str(t0)
-        should_notify = True
-        if last_notify:
-            try:
-                if now_ts - float(last_notify) < 900:
-                    should_notify = False
-            except ValueError:
-                pass
-        return should_notify
+    t0 = 1000000.0
 
     # Sub-threshold deltas must all be suppressed (False)
     sub_threshold_deltas = [
@@ -329,7 +319,9 @@ def test_debounce_delta_mathematical_precision_sweep():
         899.999,
     ]
     for d in sub_threshold_deltas:
-        assert evaluate(d) is False, f"Expected delta {d} to be suppressed"
+        assert (
+            should_send_startup_notify(t0 + d, last_notify=str(t0), debounce_seconds=900.0) is False
+        ), f"Expected delta {d} to be suppressed"
 
     # Threshold and above deltas must all be allowed (True)
     super_threshold_deltas = [
@@ -345,7 +337,9 @@ def test_debounce_delta_mathematical_precision_sweep():
         100000.0,
     ]
     for d in super_threshold_deltas:
-        assert evaluate(d) is True, f"Expected delta {d} to be allowed"
+        assert (
+            should_send_startup_notify(t0 + d, last_notify=str(t0), debounce_seconds=900.0) is True
+        ), f"Expected delta {d} to be allowed"
 
 
 # ==============================================================================
@@ -353,6 +347,7 @@ def test_debounce_delta_mathematical_precision_sweep():
 # ==============================================================================
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 class TestPowerShellSupervisorLoop:
     """Empirical tests for scripts/run_daemon.ps1 foreground runner loop."""

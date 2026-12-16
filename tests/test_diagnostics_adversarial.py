@@ -19,19 +19,16 @@ import os
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
-from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+
+from tests.helpers import AsyncSessionMock, create_in_memory_backend_overrides
 
 backend_dir = str(Path(__file__).resolve().parent.parent / "chatlens-v2" / "backend")
 if backend_dir not in sys.path:
@@ -48,56 +45,12 @@ from models import Base, Message  # noqa: E402
 import main  # noqa: E402
 
 
-class AsyncSessionMock:
-    """Async session proxy around synchronous SQLite session for offline test execution."""
-
-    def __init__(self, sync_session: Session) -> None:
-        self._s = sync_session
-        self.bind = sync_session.bind
-
-    async def execute(self, stmt: Any) -> Any:
-        return self._s.execute(stmt)
-
-    async def scalar(self, stmt: Any) -> Any:
-        return self._s.scalar(stmt)
-
-    async def commit(self) -> None:
-        self._s.commit()
-
-    async def rollback(self) -> None:
-        self._s.rollback()
-
-    async def close(self) -> None:
-        pass
-
-
 @pytest.fixture
 def in_memory_db():
     """Create an isolated in-memory SQLite database for ChatLens PostgreSQL models."""
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+    engine, override_get_db, override_session_local = create_in_memory_backend_overrides(
+        Base.metadata
     )
-    Base.metadata.create_all(engine)
-    db_lock = threading.Lock()
-
-    def override_get_db():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
-
-    @asynccontextmanager
-    async def override_session_local():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
 
     main.app.dependency_overrides[get_db] = override_get_db
 

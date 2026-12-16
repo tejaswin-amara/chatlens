@@ -1,4 +1,4 @@
-"""Bridge 001_content_hash.sql.
+"""Add content_hash column and unique deduplication index.
 
 Revision ID: 0002_content_hash
 Revises: 0001_initial_schema
@@ -6,7 +6,6 @@ Create Date: 2026-10-16 16:05:00.000000
 
 """
 
-from pathlib import Path
 from typing import Sequence, Union
 
 from alembic import op
@@ -19,29 +18,16 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     ctx = op.get_context()
-    is_postgres = ctx.dialect.name == "postgresql"
-
-    if is_postgres:
-        sql_path = Path(__file__).resolve().parent.parent / "001_content_hash.sql"
-        if sql_path.exists():
-            sql_content = sql_path.read_text(encoding="utf-8")
-            for statement in sql_content.split(";"):
-                stmt = statement.strip()
-                if stmt:
-                    op.execute(stmt)
-        else:
-            op.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS content_hash TEXT;")
-            op.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS ux_messages_content_hash ON messages (content_hash);"
-            )
+    if ctx.dialect.name == "postgresql":
+        op.execute("ALTER TABLE messages ADD COLUMN IF NOT EXISTS content_hash TEXT;")
     else:
-        try:
+        conn = op.get_bind()
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(messages);").fetchall()}
+        if "content_hash" not in cols:
             op.execute("ALTER TABLE messages ADD COLUMN content_hash TEXT;")
-        except Exception:
-            pass
-        op.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_messages_content_hash ON messages (content_hash);"
-        )
+    op.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_messages_content_hash ON messages (content_hash);"
+    )
 
 
 def downgrade() -> None:

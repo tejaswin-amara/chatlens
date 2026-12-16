@@ -11,18 +11,16 @@ import json
 import os
 import sqlite3
 import sys
-import threading
 import zipfile
-from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+
+from tests.helpers import create_in_memory_backend_overrides
 
 backend_dir = str(Path(__file__).resolve().parent.parent / "chatlens-v2" / "backend")
 if backend_dir not in sys.path:
@@ -35,57 +33,12 @@ from models import Base, Message  # noqa: E402
 import main  # noqa: E402
 
 
-class AsyncSessionMock:
-    """Async wrapper around a synchronous SQLAlchemy Session for offline testing."""
-
-    def __init__(self, sync_session: Session) -> None:
-        self._s = sync_session
-        self.bind = sync_session.bind
-
-    async def execute(self, stmt: Any) -> Any:
-        return self._s.execute(stmt)
-
-    async def scalar(self, stmt: Any) -> Any:
-        return self._s.scalar(stmt)
-
-    async def commit(self) -> None:
-        self._s.commit()
-
-    async def rollback(self) -> None:
-        self._s.rollback()
-
-    async def close(self) -> None:
-        pass
-
-
 @pytest.fixture
 def in_memory_db():
     """Create a completely isolated in-memory SQLite database using StaticPool."""
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+    engine, override_get_db, override_async_session_local = create_in_memory_backend_overrides(
+        Base.metadata
     )
-    Base.metadata.create_all(engine)
-
-    db_lock = threading.Lock()
-
-    def override_get_db():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
-
-    @asynccontextmanager
-    async def override_async_session_local():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
 
     main.app.dependency_overrides[get_db] = override_get_db
 
@@ -837,12 +790,21 @@ def test_production_api_requires_auth_but_keeps_liveness_public(in_memory_db, mo
     monkeypatch.delenv("TESTING", raising=False)
     client, _ = in_memory_db
 
+    monkeypatch.setattr("firebase_auth.HAS_FIREBASE", True)
     assert client.get("/api/chats").status_code == 401
     assert client.get("/api/healthz").status_code == 200
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/api/health").status_code == 200
+
+    monkeypatch.setattr("firebase_auth.HAS_FIREBASE", False)
+    assert client.get("/api/chats").status_code == 503
 
 
 @pytest.mark.asyncio
-async def test_timetable_and_deadlines_endpoints():
+async def test_timetable_and_deadlines_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    spark_db = tmp_path / "spark_endpoints.db"
+    sqlite3.connect(spark_db).close()
+    monkeypatch.setenv("SPARK_DB", str(spark_db))
     client = TestClient(main.app)
 
     # 1. Timetable today
@@ -895,30 +857,38 @@ async def test_monitoring_status_endpoint(in_memory_db):
 
 
 @pytest.mark.asyncio
-async def test_timetable_override_readonly_db_fallback(in_memory_db):
+async def test_timetable_override_readonly_db_fallback(
+    in_memory_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     client, _ = in_memory_db
+    override_payload = {
+        "course_code": "25SC2107E",
+        "room": "H-301A",
+        "status": "OVERRIDE",
+        "summary": "Shifted to H-301A",
+    }
+
+    # 1. Missing SPARK_DB fails closed with 503
+    monkeypatch.setenv("SPARK_DB", str(tmp_path / "missing_spark.db"))
+    res_missing = client.post("/api/timetable/override", json=override_payload)
+    assert res_missing.status_code == 503
+
+    # 2. Read-only SQLite error fails closed with 503 (never false HTTP 200 success)
+    spark_db = tmp_path / "ro_spark.db"
+    sqlite3.connect(spark_db).close()
+    monkeypatch.setenv("SPARK_DB", str(spark_db))
     with patch(
-        "src.utils.deduplication.deduplicator.record_override",
+        "config.spark_connect",
         side_effect=sqlite3.OperationalError("attempt to write a readonly database"),
     ):
-        override_payload = {
-            "course_code": "25SC2107E",
-            "room": "H-301A",
-            "status": "OVERRIDE",
-            "summary": "Shifted to H-301A",
-        }
-        res = client.post("/api/timetable/override", json=override_payload)
-        assert res.status_code == 200
-        data = res.json()
-        assert data["success"] is True
-        assert data["status"] == "ACCEPTED"
-        assert data["queued"] is True
-        assert data["room"] == "H-301A"
-        assert "read-only" in data["message"].lower() or "readonly" in data["message"].lower()
+        res_ro = client.post("/api/timetable/override", json=override_payload)
+        assert res_ro.status_code == 503
 
 
 @pytest.mark.asyncio
-async def test_erp_attendance_bunk_simulation(in_memory_db):
+async def test_erp_attendance_bunk_simulation(
+    in_memory_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     client, _ = in_memory_db
     mock_attendance = [
         {
@@ -941,44 +911,53 @@ async def test_erp_attendance_bunk_simulation(in_memory_db):
         },
     ]
 
-    with patch(
-        "src.utils.deduplication.deduplicator.meta_get",
-        side_effect=lambda k: json.dumps(mock_attendance) if k == "erp_attendance_cache" else None,
-    ):
-        # 1. Safe simulation: 1 skip on 90% attendance remains SAFE
-        res = client.get("/api/erp/attendance/bunk-simulation?course=25SC2107E&skip=1")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["course"] == "25SC2107E"
-        assert data["current_pct"] == 90.0
-        assert data["projected_pct"] == round((36 / 41) * 100.0, 2)
-        assert data["status"] == "SAFE"
-        assert data["warning"] is None
+    spark_db = tmp_path / "spark_erp.db"
+    conn = sqlite3.connect(spark_db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        ("erp_attendance_cache", json.dumps(mock_attendance)),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("SPARK_DB", str(spark_db))
 
-        # 2. Critical breach simulation: 3 skips on 77.5% attendance breaches 75%
-        res = client.get("/api/erp/attendance/bunk-simulation?course=25CS2205A&skip=3")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["course"] == "25CS2205A"
-        assert data["current_pct"] == 77.5
-        assert data["projected_pct"] == round((31 / 43) * 100.0, 2)  # 72.09%
-        assert data["status"] == "CRITICAL"
-        assert "detention threshold" in data["warning"]
+    # 1. Safe simulation: 1 skip on 90% attendance remains SAFE
+    res = client.get("/api/erp/attendance/bunk-simulation?course=25SC2107E&skip=1")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["course"] == "25SC2107E"
+    assert data["current_pct"] == 90.0
+    assert data["projected_pct"] == round((36 / 41) * 100.0, 2)
+    assert data["status"] == "SAFE"
+    assert data["warning"] is None
 
-        # 3. Course not found -> 404
-        res = client.get("/api/erp/attendance/bunk-simulation?course=NONEXISTENT&skip=1")
-        assert res.status_code == 404
+    # 2. Critical breach simulation: 3 skips on 77.5% attendance breaches 75%
+    res = client.get("/api/erp/attendance/bunk-simulation?course=25CS2205A&skip=3")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["course"] == "25CS2205A"
+    assert data["current_pct"] == 77.5
+    assert data["projected_pct"] == round((31 / 43) * 100.0, 2)  # 72.09%
+    assert data["status"] == "CRITICAL"
+    assert "detention threshold" in data["warning"]
 
-        # 4. Negative skip -> 400
-        res = client.get("/api/erp/attendance/bunk-simulation?course=25SC2107E&skip=-2")
-        assert res.status_code == 400
+    # 3. Course not found -> 404
+    res = client.get("/api/erp/attendance/bunk-simulation?course=NONEXISTENT&skip=1")
+    assert res.status_code == 404
+
+    # 4. Negative skip -> 400
+    res = client.get("/api/erp/attendance/bunk-simulation?course=25SC2107E&skip=-2")
+    assert res.status_code == 400
 
 
 @pytest.mark.asyncio
-async def test_erp_hall_ticket_endpoint(in_memory_db):
+async def test_erp_hall_ticket_endpoint(
+    in_memory_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     client, _ = in_memory_db
     mock_ticket = {
-        "student": {"id": "2300030000", "name": "Tejaswin Amara"},
+        "student": {"id": "2500000000", "name": "Test Student"},
         "schedule": [
             {
                 "course_code": "25SC2107E",
@@ -990,33 +969,47 @@ async def test_erp_hall_ticket_endpoint(in_memory_db):
         ],
     }
 
+    spark_db = tmp_path / "spark_ticket.db"
+    conn = sqlite3.connect(spark_db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        ("erp_hall_ticket_cache", json.dumps(mock_ticket)),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setenv("SPARK_DB", str(spark_db))
+
     # 1. Cached hall ticket
-    with patch(
-        "src.utils.deduplication.deduplicator.meta_get",
-        side_effect=lambda k: json.dumps(mock_ticket) if k == "erp_hall_ticket_cache" else None,
-    ):
-        res = client.get("/api/erp/hall-ticket")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["student"]["name"] == "Tejaswin Amara"
-        assert len(data["schedule"]) == 1
+    res = client.get("/api/erp/hall-ticket")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["student"]["name"] == "Test Student"
+    assert len(data["schedule"]) == 1
 
     # 2. Not available fallback
-    with patch("src.utils.deduplication.deduplicator.meta_get", return_value=None):
-        res = client.get("/api/erp/hall-ticket")
-        assert res.status_code == 200
-        data = res.json()
-        assert data["status"] == "not_available"
-        assert data["schedule"] == []
+    empty_db = tmp_path / "spark_empty_ticket.db"
+    conn_empty = sqlite3.connect(empty_db)
+    conn_empty.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn_empty.commit()
+    conn_empty.close()
+    monkeypatch.setenv("SPARK_DB", str(empty_db))
+
+    res = client.get("/api/erp/hall-ticket")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["status"] == "not_available"
+    assert data["schedule"] == []
 
 
 @pytest.mark.asyncio
-async def test_academic_ribbon_endpoint(in_memory_db):
+async def test_academic_ribbon_endpoint(
+    in_memory_db, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
     """Verify /api/academic/ribbon returns next class, today's schedule,
-    and approaching deadlines.
+    and approaching deadlines from SPARK_DB and SPARK_TIMETABLE.
     """
     from datetime import datetime, timedelta, timezone
-    from unittest.mock import MagicMock, patch
 
     ist = timezone(timedelta(hours=5, minutes=30))
     client = TestClient(main.app)
@@ -1031,81 +1024,75 @@ async def test_academic_ribbon_endpoint(in_memory_db):
     assert "today_schedule" in data
     assert "approaching_deadlines" in data
 
-    # 2. Mock slots and clock to simulate active class in progress
+    # 2. Seed isolated SPARK_TIMETABLE + SPARK_DB for Friday 2026-10-23 10:15 IST
     mock_now = datetime(2026, 10, 23, 10, 15, 0, tzinfo=ist)
+    tt_path = tmp_path / "timetable_ribbon.toml"
+    tt_path.write_text(
+        '[meta]\nterm = "T05"\n\n'
+        '[[slot]]\nday = "Fri"\nperiod = 3\ncourse = "CIS"\n'
+        'room = "HC-15C"\nfaculty = "Dr. Divya"\nsection = "S-11"\ntype = "Lecture"\n\n'
+        '[[slot]]\nday = "Fri"\nperiod = 4\ncourse = "CNNP"\n'
+        'room = "HC-15B"\nfaculty = "Dr. Srinivas"\nsection = "S-11"\ntype = "Lecture"\n',
+        encoding="utf-8",
+    )
 
-    slot_p3 = MagicMock()
-    slot_p3.period = 3
-    slot_p3.course = "CIS"
-    slot_p3.course_code = "25CS2206E"
-    slot_p3.course_name = "Cloud Infrastructure And Services"
-    slot_p3.room = "HC-15C"
-    slot_p3.faculty = "Dr. Divya"
-    slot_p3.override = None
+    outbox_payload = {
+        "summary": "Cloud Lab 4 Submission",
+        "course_name": "Cloud Infrastructure And Services",
+        "course_code": "25CS2206E",
+        "target_date": "2026-10-25",
+        "intent": "TASK_DEADLINE",
+    }
+    spark_db = tmp_path / "spark_ribbon.db"
+    conn = sqlite3.connect(spark_db)
+    conn.execute(
+        "CREATE TABLE pending (id INTEGER PRIMARY KEY, created REAL, status TEXT, event_json TEXT)"
+    )
+    conn.execute(
+        "CREATE TABLE chatlens_outbox "
+        "(id INTEGER PRIMARY KEY, ts REAL, event_type TEXT, payload_json TEXT, processed INTEGER)"
+    )
+    conn.execute(
+        "INSERT INTO chatlens_outbox (id, ts, event_type, payload_json, processed) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (101, 1700000000.0, "academic.task_deadline", json.dumps(outbox_payload), 0),
+    )
+    conn.commit()
+    conn.close()
 
-    slot_p4 = MagicMock()
-    slot_p4.period = 4
-    slot_p4.course = "CNNP"
-    slot_p4.course_code = "25CS2208E"
-    slot_p4.course_name = "Computer Networks And Network Programming"
-    slot_p4.room = "HC-15B"
-    slot_p4.faculty = "Dr. Srinivas"
-    slot_p4.override = None
+    monkeypatch.setenv("SPARK_DB", str(spark_db))
+    monkeypatch.setenv("SPARK_TIMETABLE", str(tt_path))
+    monkeypatch.setattr("config.now_ist", lambda: mock_now)
 
-    mock_slots = [slot_p3, slot_p4]
+    res = client.get("/api/academic/ribbon")
+    assert res.status_code == 200
+    ribbon = res.json()
 
-    mock_outbox = [
-        {
-            "id": 101,
-            "ts": 1700000000.0,
-            "event_type": "academic.task_deadline",
-            "payload": {
-                "summary": "Cloud Lab 4 Submission",
-                "course_name": "Cloud Infrastructure And Services",
-                "course_code": "25CS2206E",
-                "target_date": "2026-10-25",
-                "intent": "TASK_DEADLINE",
-            },
-            "processed": 0,
-        }
-    ]
+    assert ribbon["today"] == "2026-10-23"
+    assert len(ribbon["today_schedule"]) == 2
 
-    with (
-        patch("src.utils.clock.now_ist", return_value=mock_now),
-        patch("src.timetable.load", return_value=MagicMock()),
-        patch("src.timetable.get_effective_slots", return_value=mock_slots),
-        patch("src.utils.deduplication.deduplicator.list_outbox_events", return_value=mock_outbox),
-        patch("src.utils.deduplication.deduplicator.list_pending", return_value=[]),
-    ):
-        res = client.get("/api/academic/ribbon")
-        assert res.status_code == 200
-        ribbon = res.json()
+    # Verify Period 3 is IN_PROGRESS (10:00 - 10:50, current is 10:15)
+    p3_slot = ribbon["today_schedule"][0]
+    assert p3_slot["period"] == 3
+    assert p3_slot["status"] == "IN_PROGRESS"
 
-        assert ribbon["today"] == "2026-10-23"
-        assert len(ribbon["today_schedule"]) == 2
+    # Verify Period 4 is UPCOMING (10:50 - 11:40)
+    p4_slot = ribbon["today_schedule"][1]
+    assert p4_slot["period"] == 4
+    assert p4_slot["status"] == "UPCOMING"
 
-        # Verify Period 3 is IN_PROGRESS (10:00 - 10:50, current is 10:15)
-        p3_slot = ribbon["today_schedule"][0]
-        assert p3_slot["period"] == 3
-        assert p3_slot["status"] == "IN_PROGRESS"
+    # Next class should be Period 3
+    next_c = ribbon["next_class"]
+    assert next_c is not None
+    assert next_c["period"] == 3
+    assert next_c["status"] == "IN_PROGRESS"
+    assert "HC-15C" in next_c["room"]
 
-        # Verify Period 4 is UPCOMING (10:50 - 11:40)
-        p4_slot = ribbon["today_schedule"][1]
-        assert p4_slot["period"] == 4
-        assert p4_slot["status"] == "UPCOMING"
-
-        # Next class should be Period 3
-        next_c = ribbon["next_class"]
-        assert next_c is not None
-        assert next_c["period"] == 3
-        assert next_c["status"] == "IN_PROGRESS"
-        assert "HC-15C" in next_c["room"]
-
-        # Approaching deadlines
-        deadlines = ribbon["approaching_deadlines"]
-        assert len(deadlines) >= 1
-        d0 = next(d for d in deadlines if d["id"] == 101)
-        assert d0["title"] == "Cloud Lab 4 Submission"
-        assert d0["course"] == "Cloud Infrastructure And Services"
-        assert d0["days_remaining"] == 2
-        assert d0["source"] == "outbox"
+    # Approaching deadlines
+    deadlines = ribbon["approaching_deadlines"]
+    assert len(deadlines) >= 1
+    d0 = next(d for d in deadlines if d["id"] == 101)
+    assert d0["title"] == "Cloud Lab 4 Submission"
+    assert d0["course"] == "Cloud Infrastructure And Services"
+    assert d0["days_remaining"] == 2
+    assert d0["source"] == "outbox"

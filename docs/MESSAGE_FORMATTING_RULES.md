@@ -13,7 +13,7 @@ Every response delivered by ChatLens to Telegram follows this four-part structur
 
 1. **Header Block**:
    - Primary Emoji + Bold Command Title (e.g., `⏰ **Upcoming Deadlines & Academic Intel**`).
-   - Contextual subtitle in italics (e.g., `📅 *Sunday, 25 Oct 2026*` or `🕒 *Term T04 • Section S-10*`).
+   - Contextual subtitle in italics (e.g., `📅 *Sunday, 25 Oct 2026*` or `🕒 *Term T05 • Section S-10*`).
 2. **Body & Card Blocks**:
    - Top-level entities prefixed with a bullet (`•`) and bold title.
    - Child details nested using the tree connector: `  └ 📄 **Sub-Item Title**`.
@@ -42,12 +42,13 @@ Use emojis strictly according to their domain meaning:
 - ⏰ **Deadlines & Urgent Notices**: `/deadlines`, reminders
 - 📊 **Attendance & Analytics**: `/attendance`, `/bunk`, `/margins`
 - 🟢 **System Health & Online Status**: `/status`
-- 🧠 **Machine Learning** (`25SC2107E`)
-- 💻 **Data Structures & Algorithms** (`25CS2103E`)
-- ⚙️ **Operating Systems & Systems Programming** (`25CS2104E`)
-- 📡 **Embedded System Design & IoT** (`25EC2206E`)
-- 🗄️ **Database Systems Engineering** (`25CS1302E`)
-- 🌐 **Japanese Language Proficiency** (`25FL2112E`)
+- 🧠 **Generative AI & AI Platform Engineering** (`25CS2207E`)
+- 🌐 **Computer Networks & Network Programming** (`25CS2208E`)
+- ⚙️ **Deep Learning with Accelerated Computing** (`25CS3112E`)
+- ☁️ **Cloud Infrastructure & Services** (`25CS2206E`)
+- 🧩 **Global Logic Building Contest Practicum** (`25UC0037`)
+- 🌱 **Insights to Sustainable Development Goals** (`25UC0032E`)
+- 🏅 **Kabaddi** (`25SP2108E`)
 - 🏛️ **University Milestones**: Institutional academic calendar
 
 ### [R-UI-3] Link Sanitization & Markdown Safety
@@ -82,7 +83,7 @@ Use emojis strictly according to their domain meaning:
   📊 **Live Academic Attendance & Safe Bunk Margins**
   🕒 *Term T05 • Updated: 14 Nov 2026, 20:15 IST*
 
-  • 🧠 **GENAI** (`24CS2105A`) — **90.48%** 🟢 Safe
+  • 🧠 **GENAI** (`25CS2207E`) — **90.48%** 🟢 Safe
     ├ 📘 **Lecture**: 88.89% (16/18 hrs) `[████████░░]` 🟢 +0 safe
     └ 💻 **Practical**: 91.67% (22/24 hrs) `[█████████░]` 🟢 +2 safe
   ```
@@ -94,8 +95,8 @@ Use emojis strictly according to their domain meaning:
 - If information is absent from indexed chats or documents, respond strictly with: `"Not found in your chats/documents."` Never speculate or invent room numbers, dates, or faculty names.
 
 ### [R-UI-8] Timetable T05 Schedule & Period 6 Invariant
-- Timetable displays must map official periods P1 (08:10) through P11 (18:00).
-- Period 6 (`12:45–13:45`) is strictly reserved for the campus lunch break and must never be rendered as an academic lecture slot.
+- Timetable displays must map official periods P1 (`08:10`) through P13 (`19:40`).
+- Period 6 (`12:40–13:20`) is strictly reserved for the campus lunch break and must never be rendered as an academic lecture slot.
 
 ---
 

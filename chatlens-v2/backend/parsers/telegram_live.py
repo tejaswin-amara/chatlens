@@ -1,6 +1,5 @@
 """Live Telegram message fetcher via Telethon."""
 
-import asyncio
 import logging
 import os
 import sys
@@ -36,12 +35,25 @@ except ImportError:
         pass
 
 
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import config
+try:
+    from .. import config
+except ImportError:
+    _backend_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _backend_dir not in sys.path:
+        sys.path.append(_backend_dir)
+    import config  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
 SESSION_NAME = "chatlens_session"
+
+
+def _is_session_collision(exc: Exception) -> bool:
+    """Return True if exception indicates an invalidated or colliding Telethon session."""
+    return (
+        isinstance(exc, (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError))
+        or "AuthKeyDuplicated" in type(exc).__name__
+    )
 
 
 def _sender_name(sender) -> str:
@@ -74,14 +86,11 @@ async def check_status() -> bool:
         auth = await client.is_user_authorized()
         await client.disconnect()
         return bool(auth)
-    except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-        logger.warning(f"Telegram live session conflict or invalidation: {exc}")
-        return False
     except Exception as exc:
-        if "AuthKeyDuplicated" in type(exc).__name__:
-            logger.warning(f"Session collision with active daemon session: {exc}")
+        if _is_session_collision(exc):
+            logger.warning("Telegram live session conflict or invalidation: %s", exc)
             return False
-        logger.debug(f"Telegram check_status warning: {exc}")
+        logger.debug("Telegram check_status warning: %s", exc)
         return False
 
 
@@ -90,12 +99,9 @@ async def send_code(phone: str) -> str:
     client = _get_client()
     try:
         await client.connect()
-    except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-        logger.warning(f"Session collision on send_code: {exc}")
-        raise ValueError("Telegram session collision with active daemon session") from exc
     except Exception as exc:
-        if "AuthKeyDuplicated" in type(exc).__name__:
-            logger.warning(f"Session collision on send_code: {exc}")
+        if _is_session_collision(exc):
+            logger.warning("Session collision on send_code: %s", exc)
             raise ValueError("Telegram session collision with active daemon session") from exc
         raise
 
@@ -116,12 +122,9 @@ async def verify_code(phone: str, code: str, phone_code_hash: str) -> bool:
     client = _get_client()
     try:
         await client.connect()
-    except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-        logger.warning(f"Session collision on verify_code: {exc}")
-        return False
     except Exception as exc:
-        if "AuthKeyDuplicated" in type(exc).__name__:
-            logger.warning(f"Session collision on verify_code: {exc}")
+        if _is_session_collision(exc):
+            logger.warning("Session collision on verify_code: %s", exc)
             return False
         raise
 
@@ -130,50 +133,61 @@ async def verify_code(phone: str, code: str, phone_code_hash: str) -> bool:
             return True
         await client.sign_in(phone, code, phone_code_hash=phone_code_hash)
         return True
-    except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-        logger.warning(f"Session collision during sign_in: {exc}")
-        return False
-    except Exception as e:
-        if "AuthKeyDuplicated" in type(e).__name__:
-            logger.warning(f"Session collision during sign_in: {e}")
+    except Exception as exc:
+        if _is_session_collision(exc):
+            logger.warning("Session collision during sign_in: %s", exc)
             return False
-        raise ValueError(f"Failed to verify code: {e}") from e
+        raise ValueError("Failed to verify Telegram authentication code") from exc
     finally:
         try:
             await client.disconnect()
         except Exception as exc:
-            logger.debug(f"Client disconnect warning: {exc}")
+            logger.debug("Client disconnect warning: %s", exc)
+
+
+def _parse_allowlisted_chat_ids() -> set[int]:
+    spark_chat_ids_raw = os.getenv("SPARK_CHAT_IDS", "")
+    allowlisted_ids: set[int] = set()
+    for token in spark_chat_ids_raw.replace(";", ",").split(","):
+        token_str = token.strip()
+        if token_str:
+            try:
+                allowlisted_ids.add(int(token_str))
+            except ValueError:
+                pass
+    return allowlisted_ids
 
 
 async def _fetch(chat_names: list[str] | None, limit: int) -> list[dict]:
+    allowlisted_ids = _parse_allowlisted_chat_ids()
+    if not chat_names and not allowlisted_ids:
+        logger.warning(
+            "SPARK_CHAT_IDS and chat_names are both empty; refusing unallowlisted live sync"
+        )
+        return []
+
     try:
         client = _get_client()
     except Exception as exc:
-        logger.warning(f"Telegram client setup failed: {exc}")
+        logger.warning("Telegram client setup failed: %s", exc)
         return []
 
     try:
         await client.connect()
-    except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-        logger.warning(f"Telegram live connection collision with active daemon: {exc}")
-        return []
     except Exception as exc:
-        if "AuthKeyDuplicated" in type(exc).__name__:
-            logger.warning(f"Session collision detected on connect: {exc}")
+        if _is_session_collision(exc):
+            logger.warning("Telegram live connection collision with active daemon: %s", exc)
             return []
-        logger.error(f"Failed to connect to Telegram live: {exc}")
+        logger.error("Failed to connect to Telegram live: %s", exc)
         return []
 
     results: list[dict] = []
     try:
         try:
             authorized = await client.is_user_authorized()
-        except (AuthKeyDuplicatedError, SessionRevokedError, SessionExpiredError) as exc:
-            logger.warning(f"Telegram auth check collision with active daemon: {exc}")
-            return []
         except Exception as exc:
-            if "AuthKeyDuplicated" in type(exc).__name__:
-                logger.warning(f"Session collision detected on auth check: {exc}")
+            if _is_session_collision(exc):
+                logger.warning("Telegram auth check collision with active daemon: %s", exc)
                 return []
             raise
 
@@ -181,26 +195,11 @@ async def _fetch(chat_names: list[str] | None, limit: int) -> list[dict]:
             raise PermissionError("Not authorized. Please login first.")
 
         dialogs = await client.get_dialogs()
-        targets = dialogs
         if chat_names:
             name_set = {n.lower() for n in chat_names}
             targets = [d for d in dialogs if d.name.lower() in name_set]
         else:
-            # Respect SPARK_CHAT_IDS if configured
-            spark_chat_ids_raw = os.getenv("SPARK_CHAT_IDS", "")
-            allowlisted_ids: set[int] = set()
-            if spark_chat_ids_raw:
-                for token in spark_chat_ids_raw.replace(";", ",").split(","):
-                    token_str = token.strip()
-                    if token_str:
-                        try:
-                            allowlisted_ids.add(int(token_str))
-                        except ValueError:
-                            pass
-            if allowlisted_ids:
-                targets = [d for d in dialogs if getattr(d, "id", None) in allowlisted_ids]
-            else:
-                targets = targets[:5]
+            targets = [d for d in dialogs if getattr(d, "id", None) in allowlisted_ids]
 
         for dialog in targets:
             try:
@@ -227,59 +226,27 @@ async def _fetch(chat_names: list[str] | None, limit: int) -> list[dict]:
                             ),
                         }
                     )
-            except (AuthKeyDuplicatedError, SessionRevokedError) as exc:
-                logger.warning(
-                    f"Session collision while reading dialog {getattr(dialog, 'name', '')}: {exc}"
-                )
-                break
-            except Exception as e:
-                if "AuthKeyDuplicated" in type(e).__name__:
+            except Exception as exc:
+                if _is_session_collision(exc):
                     logger.warning(
-                        "Session collision detected during message iteration, stopping gracefully."
+                        "Session collision while reading dialog %s: %s",
+                        getattr(dialog, "name", ""),
+                        exc,
                     )
                     break
-                logger.error(f"Error fetching dialog {getattr(dialog, 'name', '')}: {e}")
-                if "FloodWait" in type(e).__name__:
+                logger.error("Error fetching dialog %s: %s", getattr(dialog, "name", ""), exc)
+                if "FloodWait" in type(exc).__name__:
                     logger.warning("Hit rate limit, stopping sync early.")
                     break
-    except (AuthKeyDuplicatedError, SessionRevokedError) as exc:
-        logger.warning(f"Session collision encountered during live fetch: {exc}")
-        return []
     except Exception as exc:
-        if "AuthKeyDuplicated" in type(exc).__name__:
-            logger.warning("Session collision detected during live fetch.")
+        if _is_session_collision(exc):
+            logger.warning("Session collision encountered during live fetch: %s", exc)
             return []
         raise
     finally:
         try:
             await client.disconnect()
         except Exception as exc:
-            logger.debug(f"Client disconnect warning: {exc}")
+            logger.debug("Client disconnect warning: %s", exc)
 
     return results
-
-
-def fetch_telegram_chats(chat_names: list[str] | None = None, limit: int = 1000) -> list[dict]:
-    """Fetch messages from Telegram chats via live API.
-
-    Sync wrapper around the async Telethon client. Runs safely within existing event loops.
-    """
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, _fetch(chat_names, limit)).result()
-    return asyncio.run(_fetch(chat_names, limit))
-
-
-def send_telegram_code_sync(phone: str) -> str:
-    return asyncio.run(send_code(phone))
-
-
-def verify_telegram_code_sync(phone: str, code: str, phone_code_hash: str) -> bool:
-    return asyncio.run(verify_code(phone, code, phone_code_hash))

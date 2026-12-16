@@ -22,16 +22,36 @@ services:
     name: chatlens-backend
     env: python
     rootDir: chatlens-v2/backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port 8000
+    buildCommand: pip install --require-hashes -r requirements.txt
+    startCommand: alembic upgrade head && uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}
     healthCheckPath: /api/healthz
     envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: REQUIRE_AUTH
+        value: "true"
+      - key: CHATLENS_ALLOWED_EMAILS
+        sync: false
+      - key: FIREBASE_CREDENTIALS_PATH
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
       - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
         sync: false
       - key: CELERY_BROKER_URL
         sync: false
+      - key: CELERY_RESULT_BACKEND
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: SPARK_CHAT_IDS
+        sync: false
+      - key: SPARK_DB
+        value: /var/data/spark.db
 
   - type: web
     name: chatlens-frontend

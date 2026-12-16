@@ -1,5 +1,7 @@
 from datetime import date, datetime, timedelta
 
+from src.utils import clock
+
 
 def classes_can_skip(a: int, h: int, floor: int) -> int:
     return max(0, (100 * a - floor * h) // floor)
@@ -275,7 +277,7 @@ def build_briefing(
             time_str = "All day"
             if start:
                 try:
-                    dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+                    dt = clock.to_ist(datetime.fromisoformat(start.replace("Z", "+00:00")))
                     time_str = dt.strftime("%I:%M %p")
                 except (ValueError, TypeError):
                     pass
@@ -297,7 +299,9 @@ def build_briefing(
             urgent_marker = ""
             if due_str:
                 try:
-                    due_dt = datetime.fromisoformat(due_str.replace("Z", "+00:00")).date()
+                    due_dt = clock.to_ist(
+                        datetime.fromisoformat(due_str.replace("Z", "+00:00"))
+                    ).date()
                     if (due_dt - now.date()).days <= 3:
                         urgent_marker = " [URGENT]"
                 except (ValueError, TypeError):

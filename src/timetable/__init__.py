@@ -1,4 +1,6 @@
 import os
+import re
+import time
 import tomllib
 from datetime import date, datetime
 from typing import NamedTuple
@@ -8,7 +10,48 @@ from src.utils import clock
 
 DEFAULT_TIMETABLE_PATH = "data/timetable_T04.toml"
 
-_TIMETABLE_CACHE: dict[str, tuple[float, "Timetable"]] = {}
+# Cache entries store (last_stat_monotonic, file_mtime, Timetable)
+_TIMETABLE_CACHE: dict[str, tuple[float, float, "Timetable"]] = {}
+_MTIME_CHECK_INTERVAL_SEC = 0.02
+
+_DAY_MAP = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
+_COURSE_ALIASES = {
+    "SDG": "ISDG",
+    "ISDG": "SDG",
+    "KABADDI": "KABBADI",
+    "KABBADI": "KABADDI",
+}
+_TT_TIME_RANGE_RE = re.compile(
+    r"\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*-\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b",
+    re.IGNORECASE,
+)
+_TT_P_RANGE_RE = re.compile(
+    r"(?:PERIOD\s*|P)(\d+)\s*(?:-|TO)\s*(?:PERIOD\s*|P)?(\d+)",
+    re.IGNORECASE,
+)
+_TT_P_SINGLE_RE = re.compile(r"\bP(\d+)\b", re.IGNORECASE)
+_TT_PERIOD_WORD_RE = re.compile(r"PERIOD\s*[-]?\s*(\d+)", re.IGNORECASE)
+_TT_C4_BLOCKS = (
+    (9 * 60, 10 * 60 + 40, [1, 2]),
+    (10 * 60 + 50, 12 * 60 + 30, [3, 4]),
+    (12 * 60 + 40, 13 * 60 + 30, [5]),
+    (14 * 60 + 20, 15 * 60 + 10, [7]),
+    (15 * 60 + 20, 17 * 60, [8, 9]),
+)
+_TT_PERIOD_START_MINS = {
+    1: 8 * 60 + 10,
+    2: 9 * 60 + 0,
+    3: 10 * 60 + 0,
+    4: 10 * 60 + 50,
+    5: 11 * 60 + 50,
+    7: 13 * 60 + 20,
+    8: 14 * 60 + 20,
+    9: 15 * 60 + 10,
+    10: 16 * 60 + 10,
+    11: 17 * 60 + 0,
+    12: 18 * 60 + 0,
+    13: 18 * 60 + 50,
+}
 
 
 def clear_cache() -> None:
@@ -174,7 +217,7 @@ class Meta(NamedTuple):
     sample: bool
     cluster: int = 4
     credits: int = 15
-    contact_hours: int = 38
+    contact_hours: int = 48
 
 
 class Timetable(NamedTuple):
@@ -192,16 +235,21 @@ def load(path: str | None = None) -> Timetable | None:
     data = None
     actual_path = target_path
 
-    # L1 Cache lookup keyed by resolved path and file modification time (mtime)
+    # L1 Cache lookup keyed by path, rate-limiting stat() calls by 20ms
     if not hasattr(open, "assert_called"):
-        try:
-            current_mtime = os.path.getmtime(target_path)
-            if target_path in _TIMETABLE_CACHE:
-                cached_mtime, cached_tt = _TIMETABLE_CACHE[target_path]
+        cached = _TIMETABLE_CACHE.get(target_path)
+        if cached is not None:
+            last_check, cached_mtime, cached_tt = cached
+            now_mono = time.monotonic()
+            if now_mono - last_check < _MTIME_CHECK_INTERVAL_SEC:
+                return cached_tt
+            try:
+                current_mtime = os.path.getmtime(target_path)
                 if cached_mtime == current_mtime:
+                    _TIMETABLE_CACHE[target_path] = (now_mono, cached_mtime, cached_tt)
                     return cached_tt
-        except (FileNotFoundError, OSError):
-            pass
+            except (FileNotFoundError, OSError):
+                pass
 
     try:
         with open(target_path, "rb") as f:
@@ -230,7 +278,7 @@ def load(path: str | None = None) -> Timetable | None:
         sample=is_sample,
         cluster=meta_dict.get("cluster", 4),
         credits=meta_dict.get("credits", 15),
-        contact_hours=meta_dict.get("contact_hours", 38),
+        contact_hours=meta_dict.get("contact_hours", 48),
     )
 
     slots = []
@@ -250,9 +298,10 @@ def load(path: str | None = None) -> Timetable | None:
     tt = Timetable(meta=meta, slots=slots, path=actual_path)
     try:
         file_mtime = os.path.getmtime(actual_path)
-        _TIMETABLE_CACHE[actual_path] = (file_mtime, tt)
+        now_mono = time.monotonic()
+        _TIMETABLE_CACHE[actual_path] = (now_mono, file_mtime, tt)
         if target_path != actual_path:
-            _TIMETABLE_CACHE[target_path] = (file_mtime, tt)
+            _TIMETABLE_CACHE[target_path] = (now_mono, file_mtime, tt)
     except OSError:
         pass
     return tt
@@ -454,69 +503,40 @@ def format_day_schedule(
     return "\n".join(lines)
 
 
-def parse_periods(text: str) -> list[int]:
-    import re
+def _parse_clock_time(t_str: str):
+    t_str = t_str.strip().upper()
+    if "AM" in t_str or "PM" in t_str:
+        return datetime.strptime(t_str, "%I:%M %p").time()
+    return datetime.strptime(t_str, "%H:%M").time()
 
+
+def parse_periods(text: str) -> list[int]:
     if not text:
         return []
 
-    # Check for clock time range
-    time_range_match = re.search(
-        r"\b(\d{1,2}:\d{2}\s*(?:AM|PM)?)\s*-\s*(\d{1,2}:\d{2}\s*(?:AM|PM)?)\b", text, re.IGNORECASE
-    )
-    if time_range_match:
-        try:
-            from datetime import datetime
+    # Check for clock time range only when a colon is present
+    if ":" in text:
+        time_range_match = _TT_TIME_RANGE_RE.search(text)
+        if time_range_match:
+            try:
+                t_start = _parse_clock_time(time_range_match.group(1))
+                t_end = _parse_clock_time(time_range_match.group(2))
 
-            def _parse_t(t_str: str):
-                t_str = t_str.strip().upper()
-                if "AM" in t_str or "PM" in t_str:
-                    return datetime.strptime(t_str, "%I:%M %p").time()
-                return datetime.strptime(t_str, "%H:%M").time()
+                start_mins = t_start.hour * 60 + t_start.minute
+                end_mins = t_end.hour * 60 + t_end.minute
 
-            t_start = _parse_t(time_range_match.group(1))
-            t_end = _parse_t(time_range_match.group(2))
+                for s_m, e_m, p_list in _TT_C4_BLOCKS:
+                    if abs(start_mins - s_m) <= 10 and abs(end_mins - e_m) <= 10:
+                        return p_list
 
-            start_mins = t_start.hour * 60 + t_start.minute
-            end_mins = t_end.hour * 60 + t_end.minute
+                for p, p_mins in _TT_PERIOD_START_MINS.items():
+                    if abs(start_mins - p_mins) <= 10:
+                        return [p]
+            except ValueError:
+                pass
 
-            # Check Cluster 4 Even Semester 2026-2027 block times
-            c4_blocks = [
-                (9 * 60, 10 * 60 + 40, [1, 2]),
-                (10 * 60 + 50, 12 * 60 + 30, [3, 4]),
-                (12 * 60 + 40, 13 * 60 + 30, [5]),
-                (14 * 60 + 20, 15 * 60 + 10, [7]),
-                (15 * 60 + 20, 17 * 60, [8, 9]),
-            ]
-            for s_m, e_m, p_list in c4_blocks:
-                if abs(start_mins - s_m) <= 10 and abs(end_mins - e_m) <= 10:
-                    return p_list
-
-            period_map = {
-                1: 8 * 60 + 10,
-                2: 9 * 60 + 0,
-                3: 10 * 60 + 0,
-                4: 10 * 60 + 50,
-                5: 11 * 60 + 50,
-                7: 13 * 60 + 20,
-                8: 14 * 60 + 20,
-                9: 15 * 60 + 10,
-                10: 16 * 60 + 10,
-                11: 17 * 60 + 0,
-                12: 18 * 60 + 0,
-                13: 18 * 60 + 50,
-            }
-
-            for p, p_mins in period_map.items():
-                if abs(start_mins - p_mins) <= 10:
-                    return [p]
-        except ValueError:
-            pass
-
-    periods = set()
-    range_match = re.search(
-        r"(?:PERIOD\s*|P)(\d+)\s*(?:-|TO)\s*(?:PERIOD\s*|P)?(\d+)", text, re.IGNORECASE
-    )
+    periods: set[int] = set()
+    range_match = _TT_P_RANGE_RE.search(text)
     if range_match:
         p_start = int(range_match.group(1))
         p_end = int(range_match.group(2))
@@ -524,26 +544,37 @@ def parse_periods(text: str) -> list[int]:
             if p != 6:
                 periods.add(p)
     else:
-        p_matches = re.findall(r"\bP(\d+)\b", text, re.IGNORECASE)
+        p_matches = _TT_P_SINGLE_RE.findall(text)
         if p_matches:
             for pm in p_matches:
                 p_val = int(pm)
                 if p_val != 6:
                     periods.add(p_val)
         elif "PERIOD" in text.upper():
-            p_words = re.findall(r"PERIOD\s*[-]?\s*(\d+)", text, re.IGNORECASE)
+            p_words = _TT_PERIOD_WORD_RE.findall(text)
             for pw in p_words:
                 p_val = int(pw)
                 if p_val != 6:
                     periods.add(p_val)
 
-    return sorted(list(periods))
+    return sorted(periods)
 
 
 class Verdict(NamedTuple):
     ok: bool
     reason: str
     period: list[int]
+
+
+def _course_match(c1: str, c2: str) -> bool:
+    if not c1 or not c2:
+        return False
+    u1, u2 = c1.upper(), c2.upper()
+    return u1 == u2 or _COURSE_ALIASES.get(u1) == u2
+
+
+def _norm_room(r: str | None) -> str:
+    return (r or "").replace("-", "").replace(" ", "").upper()
 
 
 def validate(event, timetable: Timetable | None) -> Verdict:
@@ -556,37 +587,21 @@ def validate(event, timetable: Timetable | None) -> Verdict:
     if not event.target_date:
         return Verdict(False, "INVALID_DATE", parse_periods(event.period or ""))
 
-    from datetime import datetime
-
     try:
-        dt = datetime.strptime(event.target_date, "%Y-%m-%d").date()
+        dt = date.fromisoformat(event.target_date)
     except Exception:
         return Verdict(False, "INVALID_DATE", parse_periods(event.period or ""))
 
     if dt < timetable.meta.valid_from or dt > timetable.meta.valid_to:
         return Verdict(False, "OUTSIDE_TERM", parse_periods(event.period or ""))
 
-    day_map = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
-    event_day = day_map.get(dt.weekday())
-
-    def _course_match(c1: str, c2: str) -> bool:
-        if not c1 or not c2:
-            return False
-        if c1.upper() == c2.upper():
-            return True
-        aliases = {
-            "SDG": "ISDG",
-            "ISDG": "SDG",
-            "KABADDI": "KABBADI",
-            "KABBADI": "KABADDI",
-        }
-        return aliases.get(c1.upper()) == c2.upper()
-
-    course_slots = [
-        s
-        for s in timetable.slots
-        if s.day == event_day and _course_match(s.course, event.course_name)
-    ]
+    event_day = _DAY_MAP.get(dt.weekday())
+    c_name = event.course_name
+    course_slots = (
+        [s for s in timetable.slots if s.day == event_day and _course_match(s.course, c_name)]
+        if c_name
+        else []
+    )
 
     periods = parse_periods(event.period or "")
     if not periods:
@@ -612,30 +627,18 @@ def validate(event, timetable: Timetable | None) -> Verdict:
         if len(blocks) > 1:
             return Verdict(False, "AMBIGUOUS_PERIOD", [])
 
-        # Exactly one block
-        periods = blocks[0]
-        return Verdict(True, "OK", periods)
+        return Verdict(True, "OK", blocks[0])
 
-    # Event provides period(s)
-    # Check if all provided periods exist for this course on this day
     slot_periods = {s.period for s in course_slots}
     for p in periods:
         if p not in slot_periods:
             return Verdict(False, "PERIOD_MISMATCH", periods)
 
-    # Check if the room is already the same
-    # But wait, validate only returns Verdict, it doesn't know the intended room unless we \
-    # check it here
-    # P3 says: "NO_CHANGE"
-    # "validate(event, timetable) -> Verdict(ok, reason, period) for ROOM_OVERRIDE: "
-    # "OUTSIDE_TERM, NO_SLOT, PERIOD_MISMATCH, AMBIGUOUS_PERIOD, NO_CHANGE, OK"
-    def _norm_room(r: str | None) -> str:
-        return (r or "").replace("-", "").replace(" ", "").upper()
-
+    target_room_norm = _norm_room(event.room)
     all_rooms_same = True
     for p in periods:
         s_opt: Slot | None = next((s_for for s_for in course_slots if s_for.period == p), None)
-        if not s_opt or _norm_room(s_opt.room) != _norm_room(event.room):
+        if not s_opt or _norm_room(s_opt.room) != target_room_norm:
             all_rooms_same = False
             break
 

@@ -12,36 +12,41 @@ from sentry_sdk.types import Event, Hint
 from structlog.types import EventDict, WrappedLogger
 
 from src.config import settings
+from src.utils.redaction import (
+    AADHAAR_RE,
+    BEARER_TOKEN_RE,
+    BOT_TOKEN_RE,
+    EMAIL_RE,
+    GEMINI_API_KEY_RE,
+    GITHUB_TOKEN_RE,
+    GOOGLE_API_KEY_RE,
+    MYNUMBER_RE,
+    OPENAI_KEY_RE,
+    PHONE_GENERAL_RE,
+    ROLL_NO_RE,
+    RRN_RE,
+    apply_redaction_rules,
+)
 
-_SECRET_PATTERNS = [
-    re.compile(r"bot\d+:[\w-]+"),
-    re.compile(r"[AF]Iza[\w-]{35}|FxxxFAKE[\w-]{31}"),
-    re.compile(r"ghp_[\w]+"),
-    re.compile(r"github_pat_[\w]+"),
-    re.compile(r"sk-[\w-]+"),
-]
-
-
-_FORBIDDEN_ID_PATTERNS = [
-    (re.compile(r"\b\d{6}[ -]?[1-8]\d{6}\b"), "[RRN Redacted]"),
-    (re.compile(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b"), "[Aadhaar Redacted]"),
-    (re.compile(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b"), "[MyNumber Redacted]"),
-    (
-        re.compile(
-            r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}|\d{5}[-.\s]\d{5})(?!\d)"
-        ),
-        "[PHONE]",
-    ),
-]
+_LOG_REDACTION_RULES = (
+    (BOT_TOKEN_RE, "***"),
+    (re.compile(r"\bbot\d+:[\w-]+"), "***"),
+    (GOOGLE_API_KEY_RE, "***"),
+    (GEMINI_API_KEY_RE, "***"),
+    (GITHUB_TOKEN_RE, "***"),
+    (OPENAI_KEY_RE, "***"),
+    (BEARER_TOKEN_RE, "***"),
+    (RRN_RE, "[RRN Redacted]"),
+    (AADHAAR_RE, "[Aadhaar Redacted]"),
+    (MYNUMBER_RE, "[MyNumber Redacted]"),
+    (ROLL_NO_RE, "[ID]"),
+    (PHONE_GENERAL_RE, "[PHONE]"),
+    (EMAIL_RE, "[EMAIL]"),
+)
 
 
 def _redact_str(val: str) -> str:
-    res = val
-    for pattern in _SECRET_PATTERNS:
-        res = pattern.sub("***", res)
-    for pattern, replacement in _FORBIDDEN_ID_PATTERNS:
-        res = pattern.sub(replacement, res)
-    return res
+    return apply_redaction_rules(val, _LOG_REDACTION_RULES)
 
 
 def _scrub_value(val: Any) -> Any:

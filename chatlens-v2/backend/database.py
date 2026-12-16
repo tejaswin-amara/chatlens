@@ -3,8 +3,8 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:5432/chatlens"
+DATABASE_URL = (
+    os.getenv("DATABASE_URL") or "postgresql+asyncpg://postgres:postgres@localhost:5432/chatlens"
 )
 
 engine_kwargs: dict[str, Any] = {"echo": False}
@@ -14,9 +14,9 @@ else:
     engine_kwargs.update(
         {
             "pool_pre_ping": True,
-            "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "300")),
-            "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
-            "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),
+            "pool_recycle": int(os.getenv("DB_POOL_RECYCLE") or "300"),
+            "pool_size": int(os.getenv("DB_POOL_SIZE") or "10"),
+            "max_overflow": int(os.getenv("DB_MAX_OVERFLOW") or "20"),
         }
     )
 

@@ -130,6 +130,8 @@ class DocumentKnowledgeLoader:
         for file_path in self.data_dir.glob("**/*"):
             if file_path.is_dir() or file_path.name.startswith("."):
                 continue
+            if "receipts" in file_path.relative_to(self.data_dir).parts:
+                continue
 
             ext = file_path.suffix.lower()
             if ext in (".pdf", ".txt", ".md"):
@@ -192,41 +194,77 @@ class DocumentKnowledgeLoader:
         source_tag = f"[Doc: {filename}]"
         chunks: list[tuple[str, str]] = []
 
-        # 1. Calendar milestones
-        if "milestones" in data or "calendar" in data or "events" in data:
-            events_dict = data.get("milestones") or data.get("calendar") or data.get("events") or {}
-            for event_name, event_info in events_dict.items():
-                m_title = event_name.replace("_", " ").title()
-                if isinstance(event_info, dict):
-                    desc = f"Academic Milestone: {m_title}\n"
-                    desc += (
-                        f"Dates: {event_info.get('start_date', '')} to "
-                        f"{event_info.get('end_date', '')}\n"
+        # 1. Calendar milestones (supports both [TERM] / [[TERM.events]] and legacy keys)
+        for key, val in data.items():
+            if key in ("meta", "slot", "slots", "courses"):
+                continue
+            if key in ("milestones", "calendar", "events") and isinstance(val, dict):
+                for event_name, event_info in val.items():
+                    m_title = event_name.replace("_", " ").title()
+                    if isinstance(event_info, dict):
+                        desc = f"Academic Milestone: {m_title}\n"
+                        desc += (
+                            f"Dates: {event_info.get('start_date', '')} to "
+                            f"{event_info.get('end_date', '')}\n"
+                        )
+                        desc += f"Description: {event_info.get('description', '')}"
+                        chunks.append((event_name, desc))
+                    elif isinstance(event_info, str):
+                        desc = f"Academic Milestone: {m_title}\nDate: {event_info}"
+                        chunks.append((event_name, desc))
+            elif isinstance(val, dict):
+                term_label = val.get("name") or val.get("term") or key
+                flat_lines = [f"Academic Term Calendar: {term_label} ({key})"]
+                for k, v in val.items():
+                    if k not in ("events", "term", "name"):
+                        flat_lines.append(f"• {k}: {v}")
+                if len(flat_lines) > 1:
+                    chunks.append((f"{key} Calendar", "\n".join(flat_lines)))
+                for ev in val.get("events", []) if isinstance(val.get("events"), list) else []:
+                    if not isinstance(ev, dict):
+                        continue
+                    ev_name = str(ev.get("name", ""))
+                    milestone = str(ev.get("milestone", ""))
+                    s_date = ev.get("start_date", "")
+                    e_date = ev.get("end_date", s_date)
+                    desc = (
+                        f"Academic Milestone ({key} - {milestone}): {ev_name}\n"
+                        f"Dates: {s_date} to {e_date}"
                     )
-                    desc += f"Description: {event_info.get('description', '')}"
-                    chunks.append((event_name, desc))
-                elif isinstance(event_info, str):
-                    desc = f"Academic Milestone: {m_title}\nDate: {event_info}"
-                    chunks.append((event_name, desc))
+                    chunks.append((f"{key}: {ev_name}", desc))
 
-        # 2. Timetable slots
-        if "slots" in data or "courses" in data:
-            slots = data.get("slots", [])
+        # 2. Timetable slots (supports both [[slot]] and legacy "slots")
+        raw_slots = data.get("slot") or data.get("slots") or []
+        if isinstance(raw_slots, list) and raw_slots:
+            term_name = (
+                data.get("meta", {}).get("term", "") if isinstance(data.get("meta"), dict) else ""
+            )
             by_course: dict[str, list[dict[str, Any]]] = {}
-            for s in slots:
-                c_code = s.get("course_code") or s.get("code") or "Unknown"
-                by_course.setdefault(c_code, []).append(s)
+            for s in raw_slots:
+                if not isinstance(s, dict):
+                    continue
+                c_code = s.get("course_code") or s.get("code") or s.get("course") or "Unknown"
+                by_course.setdefault(str(c_code), []).append(s)
 
             for c_code, c_slots in by_course.items():
-                c_name = c_slots[0].get("course_name") or c_code
-                lines = [f"Course Timetable: {c_name} ({c_code})"]
+                c_name = c_slots[0].get("course_name") or c_slots[0].get("course") or c_code
+                header = (
+                    f"Course Timetable ({term_name}): {c_name} ({c_code})"
+                    if term_name
+                    else f"Course Timetable: {c_name} ({c_code})"
+                )
+                lines = [header]
                 for slot in c_slots:
+                    time_part = (
+                        f" ({slot.get('start_time')}–{slot.get('end_time')})"
+                        if slot.get("start_time")
+                        else ""
+                    )
                     lines.append(
-                        f"• {slot.get('day')}: Period {slot.get('period')} "
-                        f"({slot.get('start_time')}–{slot.get('end_time')}) | "
+                        f"• {slot.get('day')}: Period {slot.get('period')}{time_part} | "
                         f"Room: {slot.get('room')} | Faculty: {slot.get('faculty')}"
                     )
-                chunks.append((c_name, "\n".join(lines)))
+                chunks.append((str(c_name), "\n".join(lines)))
 
         for idx, (title, text) in enumerate(chunks):
             deduplicator.store_knowledge_doc(

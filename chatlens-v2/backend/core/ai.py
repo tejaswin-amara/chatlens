@@ -7,21 +7,29 @@ Implements:
 3. Fallback compatibility across PostgreSQL/pgvector and SQLite test environments.
 """
 
+import heapq
 import inspect
 import logging
 import math
 import re
 from typing import Any
 
-from models import Message
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
+
+try:
+    from ..models import Message
+except ImportError:
+    from models import Message  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
 
 
-def _escape_like(text: str) -> str:
-    """Escape special LIKE pattern characters (% and _) for SQL queries."""
-    return text.replace("%", "\\%").replace("_", "\\_")
+def escape_like(text: str) -> str:
+    """Escape special LIKE pattern characters (\\, %, _) for SQL queries."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_escape_like = escape_like
 
 
 def _to_int_id(val: Any) -> int | None:
@@ -90,39 +98,63 @@ async def expand_context_window(
     chat_name: str | None = None,
     window_size: int = 2,
 ) -> list[Message]:
-    """Expand retrieved message hits with surrounding chronological context [M - 2, M + 2].
-
-    Args:
-        db: SQLAlchemy AsyncSession or sync Session.
-        hit_ids: Sequence of retrieved message IDs.
-        chat_name: Optional chat_name boundary filter.
-        window_size: Number of messages before and after each hit (default 2 for [M-2, M+2]).
-
-    Returns:
-        Chronologically ordered messages containing both hits and their context window.
-    """
+    """Expand retrieved message hits with surrounding per-chat chronological context [M-2, M+2]."""
     clean_hits = [_to_int_id(x) for x in hit_ids]
     valid_hits = [x for x in clean_hits if x is not None and x > 0]
     if not valid_hits:
         return []
 
-    target_ids = {
-        cid
-        for m_id in valid_hits
-        for cid in range(m_id - window_size, m_id + window_size + 1)
-        if cid > 0
-    }
-    if not target_ids:
+    hit_stmt = select(Message).where(Message.id.in_(valid_hits))
+    if chat_name:
+        hit_stmt = hit_stmt.where(Message.chat_name == chat_name)
+    exec_hits = db.execute(hit_stmt)
+    res_hits = await exec_hits if inspect.isawaitable(exec_hits) else exec_hits
+    hit_rows = list(res_hits.scalars().all())
+    if not hit_rows:
         return []
 
-    stmt = select(Message).where(Message.id.in_(target_ids))
-    if chat_name:
-        stmt = stmt.where(Message.chat_name == chat_name)
-    stmt = stmt.order_by(Message.timestamp.asc(), Message.id.asc())
+    if window_size <= 0:
+        return sorted(hit_rows, key=lambda m: (m.timestamp or "", m.id or 0))
 
-    exec_res = db.execute(stmt)
-    result = await exec_res if inspect.isawaitable(exec_res) else exec_res
-    return list(result.scalars().all())
+    collected: dict[int, Message] = {m.id: m for m in hit_rows if m.id is not None}
+    for hit in hit_rows:
+        ts = hit.timestamp or ""
+        mid = hit.id
+        if mid is None:
+            continue
+        base = select(Message).where(
+            Message.chat_name == hit.chat_name
+            if hit.chat_name is not None
+            else Message.chat_name.is_(None)
+        )
+        prev_stmt = (
+            base.where(
+                or_(
+                    Message.timestamp < ts,
+                    and_(Message.timestamp == ts, Message.id < mid),
+                )
+            )
+            .order_by(Message.timestamp.desc(), Message.id.desc())
+            .limit(window_size)
+        )
+        next_stmt = (
+            base.where(
+                or_(
+                    Message.timestamp > ts,
+                    and_(Message.timestamp == ts, Message.id > mid),
+                )
+            )
+            .order_by(Message.timestamp.asc(), Message.id.asc())
+            .limit(window_size)
+        )
+        for stmt in (prev_stmt, next_stmt):
+            exec_nb = db.execute(stmt)
+            res_nb = await exec_nb if inspect.isawaitable(exec_nb) else exec_nb
+            for row in res_nb.scalars().all():
+                if row.id is not None:
+                    collected[row.id] = row
+
+    return sorted(collected.values(), key=lambda m: (m.timestamp or "", m.id or 0))
 
 
 def _cosine_distance(v1: list[float], v2: list[float]) -> float:
@@ -197,27 +229,39 @@ async def hybrid_retrieve_messages(
                         d_ids.append(val)
                 dense_ids = d_ids
             else:
-                # In-memory / SQLite fallback: fetch messages and compute cosine distance
-                dense_fallback_stmt: Any = select(Message.id, Message.embedding).where(
-                    Message.embedding.isnot(None)
+                # In-memory / SQLite fallback: stream embeddings in chunks and keep bounded top-K
+                dense_fallback_stmt: Any = (
+                    select(Message.id, Message.embedding)
+                    .where(Message.embedding.isnot(None))
+                    .execution_options(yield_per=500, stream_results=True)
                 )
                 if chat_name:
                     dense_fallback_stmt = dense_fallback_stmt.where(Message.chat_name == chat_name)
                 exec_dense = db.execute(dense_fallback_stmt)
                 res_dense = await exec_dense if inspect.isawaitable(exec_dense) else exec_dense
-                candidates = res_dense.all()
-                scored_candidates: list[tuple[int, float]] = []
-                for row in candidates:
-                    cid = _to_int_id(row[0])
-                    emb = row[1]
-                    if cid is not None and emb is not None:
-                        emb_vals = (
-                            emb if isinstance(emb, list) else getattr(emb, "tolist", lambda: [])()
-                        )
-                        dist = _cosine_distance(query_embedding, emb_vals)
-                        scored_candidates.append((cid, dist))
-                scored_candidates.sort(key=lambda x: x[1])
-                dense_ids = [c[0] for c in scored_candidates[:limit]]
+                top_heap: list[tuple[float, int]] = []
+                batches = (
+                    res_dense.partitions(500)
+                    if hasattr(res_dense, "partitions")
+                    else [res_dense.all()]
+                )
+                for batch in batches:
+                    for row in batch:
+                        cid = _to_int_id(row[0])
+                        emb = row[1]
+                        if cid is not None and emb is not None:
+                            emb_vals = (
+                                emb
+                                if isinstance(emb, list)
+                                else getattr(emb, "tolist", lambda: [])()
+                            )
+                            dist = _cosine_distance(query_embedding, emb_vals)
+                            entry = (-dist, cid)
+                            if len(top_heap) < limit:
+                                heapq.heappush(top_heap, entry)
+                            elif entry > top_heap[0]:
+                                heapq.heapreplace(top_heap, entry)
+                dense_ids = [cid for _, cid in sorted(top_heap, key=lambda x: (-x[0], x[1]))]
         except Exception as exc:
             logger.debug(f"Dense vector retrieval failed: {exc}")
 
@@ -251,7 +295,9 @@ async def hybrid_retrieve_messages(
                         Message.chat_name == chat_name
                     )
                 if words:
-                    conditions = [Message.text.ilike(f"%{_escape_like(w)}%") for w in words[:6]]
+                    conditions = [
+                        Message.text.ilike(f"%{escape_like(w)}%", escape="\\") for w in words[:6]
+                    ]
                     sparse_fallback_stmt = sparse_fallback_stmt.where(or_(*conditions))
                 sparse_fallback_stmt = sparse_fallback_stmt.order_by(
                     Message.timestamp.desc(), Message.id.desc()

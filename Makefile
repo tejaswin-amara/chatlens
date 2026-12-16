@@ -5,9 +5,13 @@ check: lint typecheck test security frontend-check
 lint:
 	uv run ruff check src tests scripts chatlens-v2/backend
 	uv run ruff format --check src tests scripts chatlens-v2/backend
+	uv run python scripts/check_adrs.py
+	uv run python scripts/harvest_debt.py
 	uv run python scripts/lint_migration.py
 	uv run python scripts/scan_motion.py
 	uv run python scripts/verify_deployment.py --check-config
+	! git grep "datetime.now(" src/ | grep -v "src/utils/clock.py"
+	! git grep -E "temperature|top_p|top_k" src/parsing/ai_extractor.py
 
 format:
 	uv run ruff format src tests scripts chatlens-v2/backend
@@ -26,4 +30,4 @@ security:
 	osv-scanner -r .
 
 frontend-check:
-	cd chatlens-v2/frontend && npm run lint && npx tsc --noEmit && npx vitest run && npm run build
+	cd chatlens-v2/frontend && npm test -- --run && npm run lint && npx tsc --noEmit && npm run build

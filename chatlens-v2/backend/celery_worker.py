@@ -3,16 +3,35 @@ import hashlib
 import inspect
 import logging
 import os
+import stat
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from database import AsyncSessionLocal
-from embeddings import generate_embeddings_batch as gen_batch
-from models import Message
-from parsers.telegram import parse_telegram_export
-from parsers.whatsapp import parse_whatsapp_export
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+try:
+    from . import config
+    from .database import AsyncSessionLocal
+    from .embeddings import DEFAULT_EMBEDDING_MODEL
+    from .embeddings import generate_embeddings_batch as gen_batch
+    from .models import Message
+    from .parsers.telegram import parse_telegram_export
+    from .parsers.whatsapp import parse_whatsapp_export
+except ImportError:
+    from database import AsyncSessionLocal  # type: ignore[no-redef]
+    from embeddings import DEFAULT_EMBEDDING_MODEL  # type: ignore[no-redef]
+    from embeddings import generate_embeddings_batch as gen_batch  # type: ignore[no-redef]
+    from models import Message  # type: ignore[no-redef]
+    from parsers.telegram import parse_telegram_export  # type: ignore[no-redef]
+    from parsers.whatsapp import parse_whatsapp_export  # type: ignore[no-redef]
+
+    import config  # type: ignore[no-redef]
 
 try:
     from google import genai
@@ -30,7 +49,11 @@ except ImportError:
     class DummyCelery:
         def task(self, *args: Any, **kwargs: Any) -> Any:
             def decorator(fn: Any) -> Any:
-                fn.delay = fn
+                def _delay(*d_args: Any, **d_kwargs: Any) -> SimpleNamespace:
+                    result = fn(*d_args, **d_kwargs)
+                    return SimpleNamespace(id=str(uuid.uuid4()), result=result)
+
+                fn.delay = _delay
                 return fn
 
             return decorator
@@ -39,19 +62,22 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_ALLOWED_PLATFORMS = frozenset({"whatsapp", "telegram"})
+_MAX_ZIP_UNCOMPRESSED_BYTES = max(config.MAX_UPLOAD_BYTES * 5, 250 * 1024 * 1024)
+
 
 def generate_embeddings_batch(
     texts: list[str],
     *,
     batch_size: int = 100,
-    model: str = "text-embedding-004",
+    model: str = DEFAULT_EMBEDDING_MODEL,
 ) -> list[list[float] | None]:
     """Generate vector embeddings for a list of texts via Google GenAI with batching."""
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or genai is None:
         return [None] * len(texts)
     try:
-        client = genai.Client(api_key=api_key)
+        client = config.get_genai_client(api_key, genai_mod=genai)
         return gen_batch(
             client,
             texts,
@@ -60,7 +86,7 @@ def generate_embeddings_batch(
             batch_size=batch_size,
         )
     except Exception as exc:
-        logger.debug(f"Batch embedding failed: {exc}")
+        logger.warning("Batch embedding failed: %s", exc)
         return [None] * len(texts)
 
 
@@ -76,12 +102,11 @@ async def save_messages(messages: list[dict[str, Any]]) -> None:
             )
             msg["content_hash"] = hashlib.sha256(msg_str.encode("utf-8")).hexdigest()
 
-        # Batch embed all non-empty messages to enrich vector search without truncation
-        # using Gemini text-embedding-004 batched up to 100 texts per request
+        # Batch embed all non-empty messages using Gemini gemini-embedding-001 (768 dims)
         api_key = os.getenv("GEMINI_API_KEY")
         if api_key and genai is not None:
             try:
-                client = genai.Client(api_key=api_key)
+                client = config.get_genai_client(api_key, genai_mod=genai)
                 embed_candidates = [
                     m for m in messages if isinstance(m.get("text"), str) and m["text"].strip()
                 ]
@@ -93,14 +118,14 @@ async def save_messages(messages: list[dict[str, Any]]) -> None:
                         client,
                         chunk_texts,
                         task_type="RETRIEVAL_DOCUMENT",
-                        model="text-embedding-004",
+                        model=DEFAULT_EMBEDDING_MODEL,
                         batch_size=batch_size,
                     )
                     for m, emb in zip(chunk, chunk_embs, strict=False):
                         if emb is not None:
                             m["embedding"] = emb
             except Exception as exc:
-                logger.debug(f"Batch embedding skipped: {exc}")
+                logger.warning("Batch embedding skipped during save_messages: %s", exc)
 
         is_sqlite = False
         bind = getattr(session, "bind", None)
@@ -114,7 +139,10 @@ async def save_messages(messages: list[dict[str, Any]]) -> None:
             is_sqlite = getattr(bind.dialect, "name", "") == "sqlite"
         if not is_sqlite:
             try:
-                from database import DATABASE_URL, engine
+                try:
+                    from .database import DATABASE_URL, engine
+                except ImportError:
+                    from database import DATABASE_URL, engine  # type: ignore[no-redef]
 
                 if hasattr(engine, "dialect") and getattr(engine.dialect, "name", "") == "sqlite":
                     is_sqlite = True
@@ -147,37 +175,67 @@ async def save_messages(messages: list[dict[str, Any]]) -> None:
             await commit_res
 
 
+def _extract_zip_safely(file_path: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Validate and extract chat files from a zip archive with symlink and size guards."""
+    messages: list[dict[str, Any]] = []
+    with zipfile.ZipFile(file_path, "r") as z:
+        total_declared = 0
+        safe_infos: list[zipfile.ZipInfo] = []
+        for info in z.infolist():
+            if os.path.isabs(info.filename) or ".." in Path(info.filename).parts:
+                return [], "Zip contains unsafe path traversal"
+            if stat.S_ISLNK(info.external_attr >> 16):
+                return [], "Zip contains unsupported symbolic links"
+            if info.is_dir() or info.filename.startswith("__MACOSX"):
+                continue
+            lower_name = info.filename.lower()
+            if not (lower_name.endswith(".txt") or lower_name.endswith(".json")):
+                continue
+            total_declared += max(0, info.file_size)
+            if total_declared > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                return [], "Uncompressed zip contents exceed maximum allowed size"
+            safe_infos.append(info)
+
+        if not safe_infos:
+            return [], None
+
+        extracted_bytes = 0
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir).resolve()
+            for info in safe_infos:
+                dest = (tmp_root / info.filename).resolve()
+                if not dest.is_relative_to(tmp_root):
+                    return [], "Zip contains unsafe path traversal"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info, "r") as src_fp, open(dest, "wb") as dst_fp:
+                    while True:
+                        chunk = src_fp.read(65536)
+                        if not chunk:
+                            break
+                        extracted_bytes += len(chunk)
+                        if extracted_bytes > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                            return [], "Uncompressed zip contents exceed maximum allowed size"
+                        dst_fp.write(chunk)
+                if info.filename.lower().endswith(".json"):
+                    messages.extend(parse_telegram_export(str(dest)))
+                else:
+                    messages.extend(parse_whatsapp_export(str(dest)))
+    return messages, None
+
+
 def parse_and_save_sync(file_path: str, platform: str) -> dict[str, Any]:
     """Synchronous parsing and DB commit fallback when Celery/Redis is not running."""
     try:
+        if platform not in _ALLOWED_PLATFORMS:
+            return {"status": "error", "error": f"Unsupported platform '{platform}'"}
+
         messages: list[dict[str, Any]] = []
-        import tempfile
-        import zipfile
-        from pathlib import Path
-
         if zipfile.is_zipfile(file_path):
-            with zipfile.ZipFile(file_path, "r") as z:
-                # Security check: verify no path traversal
-                for info in z.infolist():
-                    if os.path.isabs(info.filename) or ".." in Path(info.filename).parts:
-                        return {"status": "error", "error": "Zip contains unsafe path traversal"}
-
-                namelist = [
-                    n
-                    for n in z.namelist()
-                    if not n.startswith("__MACOSX")
-                    and (n.lower().endswith(".txt") or n.lower().endswith(".json"))
-                ]
-                if not namelist:
-                    return {"status": "done", "count": 0}
-
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    for n in namelist:
-                        extracted = z.extract(n, path=tmpdir)
-                        if n.lower().endswith(".json"):
-                            messages.extend(parse_telegram_export(extracted))
-                        else:
-                            messages.extend(parse_whatsapp_export(extracted))
+            messages, err = _extract_zip_safely(file_path)
+            if err:
+                return {"status": "error", "error": err}
+            if not messages:
+                return {"status": "done", "count": 0}
         elif platform == "whatsapp":
             messages = parse_whatsapp_export(file_path)
         elif platform == "telegram":
@@ -198,8 +256,9 @@ def parse_and_save_sync(file_path: str, platform: str) -> dict[str, Any]:
                 asyncio.run(save_messages(messages))
 
         return {"status": "done", "count": len(messages)}
-    except Exception as e:
-        return {"status": "error", "error": str(e)}
+    except Exception:
+        logger.exception("Failed to parse and save chat upload (%s)", platform)
+        return {"status": "error", "error": "Failed to parse uploaded chat file"}
     finally:
         try:
             os.remove(file_path)
@@ -223,7 +282,10 @@ def run_system_diagnostics_sync(
     use_ai: bool = False, auto_remediate: bool = False
 ) -> dict[str, Any]:
     """Execute system diagnostics and optional safe auto-remediations synchronously."""
-    from diagnostics import DiagnosticsService
+    try:
+        from .diagnostics import DiagnosticsService
+    except ImportError:
+        from diagnostics import DiagnosticsService  # type: ignore[no-redef]
 
     service = DiagnosticsService()
 
@@ -292,7 +354,9 @@ async def backfill_embeddings_sync(
             "total_candidates": 0,
         }
 
-    client = genai.Client(api_key=api_key)
+    batch_size = max(1, min(int(batch_size), 500))
+    limit = max(1, min(int(limit), 10000))
+    client = config.get_genai_client(api_key, genai_mod=genai)
     updated_count = 0
 
     async with AsyncSessionLocal() as session:
@@ -319,7 +383,7 @@ async def backfill_embeddings_sync(
                 client,
                 texts,
                 task_type="RETRIEVAL_DOCUMENT",
-                model="text-embedding-004",
+                model=DEFAULT_EMBEDDING_MODEL,
                 batch_size=batch_size,
             )
             for msg_item, emb in zip(chunk, embs, strict=False):

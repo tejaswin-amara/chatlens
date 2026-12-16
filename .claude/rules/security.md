@@ -7,5 +7,5 @@
 
 ## Ingestion Boundaries
 - **Strictly Read-Only Telegram Ingestion**: Telethon client NEVER posts into groups or broadcast channels. Outbound communication is directed exclusively to the owner via the Telegram Bot API or Saved Messages (`"me"`).
-- **Prompt Injection Defense**: Untrusted messages sent to Gemini are sanitized, stripped of PII tokens (`[EMAIL]`, `[URL]`, `[PHONE]`), and enclosed within `<telegram_message>` structural delimiters.
+- **Prompt Injection Defense**: Untrusted messages sent to Gemini are sanitized, stripped of PII tokens (`[EMAIL]`, `[URL]`, `[PHONE]`), and enclosed within `<untrusted_telegram_message>` (and `<untrusted_chat_history>` for RAG context) structural delimiters.
 - **Mandatory Confirmation**: `HOLIDAY`, `CLASS_CANCELLED`, and all Gemini-derived events unconditionally require manual confirmation (`Decision.CONFIRM`) by the owner before any Calendar/Tasks write occurs.

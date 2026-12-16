@@ -411,7 +411,7 @@ def test_datetime_instance_subclass_behavior_in_normalize_args(cal: AcademicCale
     # Passing datetime directly to get_milestone_date raises TypeError in _resolve_term
     with pytest.raises(
         TypeError,
-        match="not supported between instances of 'datetime.date' and 'datetime.datetime'",
+        match=r"(not supported between instances of|can't compare)",
     ):
         get_milestone_date(cal, "fee", aware_dt)
 

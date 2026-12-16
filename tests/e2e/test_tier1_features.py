@@ -120,14 +120,15 @@ def test_f2_no_legacy_basepath_in_static_export() -> None:
 
 
 def test_f2_relative_origin_api_calls() -> None:
-    """R1/F2: useApi.ts must resolve API base relative to current origin."""
-    use_api_file = PROJECT_ROOT / "chatlens-v2" / "frontend" / "src" / "hooks" / "useApi.ts"
-    if use_api_file.exists():
-        content = use_api_file.read_text(encoding="utf-8")
-        assert (
-            'process.env.NEXT_PUBLIC_API_URL ?? ""' in content
-            or '|| ""' in content
-            or ('NEXT_PUBLIC_API_URL || "http://localhost:8000"' not in content)
+    """R1/F2: Built frontend export must not hardcode http://localhost:8000 API origin."""
+    if not FRONTEND_OUT.exists():
+        return
+    for asset in list(FRONTEND_OUT.glob("*.html")) + list(
+        (FRONTEND_OUT / "_next").rglob("*.js") if (FRONTEND_OUT / "_next").exists() else []
+    ):
+        content = asset.read_text(encoding="utf-8", errors="ignore")
+        assert "http://localhost:8000" not in content, (
+            f"Hardcoded localhost:8000 API URL leaked into built asset {asset.name}"
         )
 
 

@@ -11,14 +11,14 @@ class ExtractedAcademicEvent(BaseModel):
     ] = Field(description="The primary intent of the message or notice.")
     course_name: str | None = Field(
         default=None,
-        description="Identified course name (e.g. DSA, OSSP, ML, ESD, DBSE, Japanese)",
+        description="Identified course name (e.g. DLAC, CIS, CNNP, GENAI, GLBC, ISDG, KABBADI)",
     )
     course_code: str | None = Field(
-        default=None, description="Course code if present (e.g., 25CS2103E)"
+        default=None, description="Course code if present (e.g., 25CS3112E)"
     )
     room: str | None = Field(
         default=None,
-        description="Updated room number (e.g., H-005, HC-15C, H-301A, H107A, H006)",
+        description="Updated room number (e.g., H-005, HC-15C, HC-15D, H107A, H006)",
     )
     target_date: str | None = Field(
         default=None, description="Target date in ISO YYYY-MM-DD format"

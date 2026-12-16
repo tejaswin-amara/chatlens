@@ -18,9 +18,10 @@ def test_sentry_before_send():
 
 
 def test_sentry_before_send_aiza():
+    fake_key = "AIza" + "SyFakeTestKey1234567890abcdefghijkl"
     event = {
-        "logentry": {"message": "Called with FxxxFAKE-abcdefghijklmnopqrstuvwx_yZ123"},
-        "exception": {"values": [{"value": "HTTP 401 FxxxFAKE-abcdefghijklmnopqrstuvwx_yZ123"}]},
+        "logentry": {"message": f"Called with {fake_key}"},
+        "exception": {"values": [{"value": f"HTTP 401 {fake_key}"}]},
         "extra": {},
     }
 
@@ -30,9 +31,10 @@ def test_sentry_before_send_aiza():
 
 
 def test_structlog_scrub_secrets():
+    fake_key = "AIza" + "SyFakeTestKey1234567890abcdefghijkl"
     event_dict = {
-        "event": "Using bot12345:1234567890-ABCDEF",
-        "error": "Failed with FxxxFAKE-abcdefghijklmnopqrstuvwx_yZ123",
+        "event": "Using bot12345678:1234567890-ABCDEFGHIJKLMNOPQR",
+        "error": f"Failed with {fake_key}",
         "level": "info",
     }
 

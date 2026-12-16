@@ -13,15 +13,7 @@ def export_prompt(output_path: Path | None = None) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(SYSTEM_INSTRUCTION, encoding="utf-8")
 
-    # Also mirror to evals/prompt.txt for backwards compatibility with legacy evaluators
-    legacy_prompt_path = repo_root / "evals" / "prompt.txt"
-    legacy_prompt_path.parent.mkdir(parents=True, exist_ok=True)
-    legacy_prompt_path.write_text(SYSTEM_INSTRUCTION, encoding="utf-8")
-
-    print(
-        f"Exported system prompt ({len(SYSTEM_INSTRUCTION)} chars) "
-        f"to {output_path} and {legacy_prompt_path}"
-    )
+    print(f"Exported system prompt ({len(SYSTEM_INSTRUCTION)} chars) to {output_path}")
     return output_path
 
 

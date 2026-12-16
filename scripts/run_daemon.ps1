@@ -39,6 +39,17 @@ $DbPath = if ($Database) {
 
 $PidFile = "logs/spark_daemon.pid"
 $StopFile = "logs/spark_daemon.stop"
+$Halt2File = "logs/spark_daemon.halt2"
+
+function Rotate-LogIfOversized {
+    param(
+        [string]$Path,
+        [long]$MaxBytes = 10485760
+    )
+    if ((Test-Path $Path) -and ((Get-Item $Path).Length -gt $MaxBytes)) {
+        Move-Item -Path $Path -Destination "$Path.1" -Force -ErrorAction SilentlyContinue
+    }
+}
 
 function Clean-StalePidFile {
     if (Test-Path $PidFile) {
@@ -57,7 +68,7 @@ function Clean-StalePidFile {
 
 function Get-DaemonProcess {
     Get-CimInstance Win32_Process -Filter "Name like '%python%'" -ErrorAction SilentlyContinue | Where-Object {
-        $_.CommandLine -match "src\.main" -and $_.ProcessId -ne $PID
+        $_.CommandLine -match "-m\s+src\.main\b" -and $_.ProcessId -ne $PID
     } | Where-Object {
         Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue
     }
@@ -89,6 +100,9 @@ if ($Stop) {
 
     if (-not (Test-Path "logs")) {
         New-Item -ItemType Directory -Path "logs" -Force | Out-Null
+    }
+    if (Test-Path $Halt2File) {
+        Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
     }
 
     # 1. Collect target processes (supervisor + daemon)
@@ -125,6 +139,7 @@ if ($Stop) {
     if ($TargetPids.Count -eq 0) {
         if (Test-Path $PidFile) { Remove-Item -Path $PidFile -Force -ErrorAction SilentlyContinue }
         if (Test-Path $StopFile) { Remove-Item -Path $StopFile -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $Halt2File) { Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue }
         Write-Host "[!] No running ChatLens daemon process found." -ForegroundColor Yellow
         exit 0
     }
@@ -172,6 +187,9 @@ if ($Stop) {
     if (Test-Path $StopFile) {
         Remove-Item -Path $StopFile -Force -ErrorAction SilentlyContinue
     }
+    if (Test-Path $Halt2File) {
+        Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
+    }
 
     if ($StoppedCount -gt 0) {
         Write-Host "[+] ChatLens PA Daemon stopped successfully ($StoppedCount process(es) terminated)." -ForegroundColor Green
@@ -211,8 +229,9 @@ if ($Status) {
     if (Test-Path $DbPath) {
         $statusPy = @'
 import sys, sqlite3, time
+from pathlib import Path
 try:
-    c = sqlite3.connect(sys.argv[1])
+    c = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
     rows = dict(c.execute('SELECT key, value FROM meta').fetchall())
     hb = rows.get('last_heartbeat')
     st = rows.get('last_startup_notify_ts')
@@ -254,8 +273,9 @@ if ($HealthCheck) {
 
     $integrityPy = @'
 import sys, sqlite3
+from pathlib import Path
 try:
-    c = sqlite3.connect(sys.argv[1])
+    c = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
     res = c.execute('PRAGMA integrity_check;').fetchone()
     if res and str(res[0]).lower() == 'ok':
         print('ok')
@@ -276,8 +296,9 @@ except Exception as e:
     # 3. Verify meta table last_heartbeat or last_startup_notify_ts freshness (< 180s)
     $freshnessPy = @'
 import sys, sqlite3, time
+from pathlib import Path
 try:
-    c = sqlite3.connect(sys.argv[1])
+    c = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
     rows = dict(c.execute('SELECT key, value FROM meta').fetchall())
     valid_ts = []
     for k in ('last_heartbeat', 'last_startup_notify_ts'):
@@ -327,6 +348,9 @@ if ($Background) {
     if (-not (Test-Path "logs")) {
         New-Item -ItemType Directory -Path "logs" -Force | Out-Null
     }
+    if (Test-Path $Halt2File) {
+        Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
+    }
 
     $RawScriptPath = if ($PSCommandPath) { $PSCommandPath } else { $MyInvocation.MyCommand.Definition }
     $ScriptPath = (Resolve-Path $RawScriptPath).Path
@@ -364,6 +388,9 @@ $CurrentBackoff = $Backoff
 if (Test-Path $StopFile) {
     Remove-Item -Path $StopFile -Force -ErrorAction SilentlyContinue
 }
+if (Test-Path $Halt2File) {
+    Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
+}
 
 try {
     while ($true) {
@@ -374,6 +401,7 @@ try {
         }
         try {
             if ($LogToFile) {
+                Rotate-LogIfOversized -Path "logs/spark.log"
                 if (Get-Command uv -ErrorAction SilentlyContinue) {
                     & uv run python -m src.main *>> logs/spark.log
                 } else {
@@ -403,6 +431,7 @@ try {
                     break
                 }
             } elseif ($ExitCode -eq 2) {
+                New-Item -ItemType File -Path $Halt2File -Force -ErrorAction SilentlyContinue | Out-Null
                 Write-Host "[-] Unrecoverable configuration or auth error (exit code 2). Halting supervisor." -ForegroundColor Red
                 break
             } else {

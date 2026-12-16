@@ -14,7 +14,7 @@ Execute the complete Awesome Dev Pipeline v2.2.0 local verification suite across
    ```bash
    uv run mypy src scripts benchmarks chatlens-v2/backend
    ```
-4. **Python Test Suite (Runtime Warnings Treated as Errors)**:
+4. **Python Test Suite (Runtime Warnings Treated as Errors — covers `tests/` & `chatlens-v2/backend/tests/`)**:
    ```bash
    uv run pytest -q -W error::RuntimeWarning
    ```
@@ -22,9 +22,9 @@ Execute the complete Awesome Dev Pipeline v2.2.0 local verification suite across
    ```bash
    uv run pytest -q tests/test_prompt_drift.py
    ```
-6. **Frontend Static Checks & Production Build**:
+6. **Frontend Unit Tests, Static Checks & Production Build**:
    ```bash
-   cd chatlens-v2/frontend && npm run lint && npx tsc --noEmit && npm run build
+   cd chatlens-v2/frontend && npm test -- --run && npm run lint && npx tsc --noEmit && npm run build
    ```
 7. **Negative Invariant Audits**:
    - Verify zero un-bracketed `datetime.now()` occurrences in `src/` outside `src.utils.clock`:

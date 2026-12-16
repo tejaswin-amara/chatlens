@@ -28,6 +28,16 @@ import pytest
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
+def _clean_loopback_env() -> dict[str, str]:
+    """Return an environment dict that bypasses host HTTP/HTTPS proxies for 127.0.0.1."""
+    env = os.environ.copy()
+    for key in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        env.pop(key, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
+    return env
+
+
 # ==============================================================================
 # Helper Mock HTTP Servers for Live Probe Testing
 # ==============================================================================
@@ -88,7 +98,7 @@ class TestHealthcheckFailureDetection:
                     "timeout=3).getcode() == 200 else 1)"
                 ),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603
+            res = subprocess.run(cmd, capture_output=True, text=True, env=_clean_loopback_env())  # noqa: S603
             assert res.returncode == 0, f"Expected 0 on HTTP 200, got {res.returncode}"
         finally:
             server.shutdown()
@@ -107,7 +117,7 @@ class TestHealthcheckFailureDetection:
                     "timeout=3).getcode() == 200 else 1)"
                 ),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603
+            res = subprocess.run(cmd, capture_output=True, text=True, env=_clean_loopback_env())  # noqa: S603
             assert res.returncode == 1, f"Expected 1 on HTTP {status_code}, got {res.returncode}"
         finally:
             server.shutdown()
@@ -127,7 +137,7 @@ class TestHealthcheckFailureDetection:
                 "sys.exit(0 if urllib.request.urlopen(url, timeout=3).getcode() == 200 else 1)"
             ),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603
+        res = subprocess.run(cmd, capture_output=True, text=True, env=_clean_loopback_env())  # noqa: S603
         assert res.returncode == 1, (
             f"Expected exit code 1 on connection refused, got {res.returncode}"
         )
@@ -145,7 +155,7 @@ class TestHealthcheckFailureDetection:
                     "timeout=1).getcode() == 200 else 1)"
                 ),
             ]
-            res = subprocess.run(cmd, capture_output=True, text=True)  # noqa: S603
+            res = subprocess.run(cmd, capture_output=True, text=True, env=_clean_loopback_env())  # noqa: S603
             assert res.returncode == 1, f"Expected exit code 1 on timeout, got {res.returncode}"
         finally:
             server.shutdown()
@@ -365,14 +375,21 @@ class TestSecretMaskingIntegrity:
                         assert not match, f"Potential real {label} detected in {key}={val}"
 
     def test_gitignore_protects_secrets(self) -> None:
-        """Verify .gitignore blocks .env, production env, session files, and credentials."""
-        gitignore_path = PROJECT_ROOT / ".gitignore"
-        assert gitignore_path.exists()
-        content = gitignore_path.read_text(encoding="utf-8")
-
-        required_patterns = [".env", "*.session"]
-        for pat in required_patterns:
-            assert pat in content, f"Pattern '{pat}' missing from .gitignore"
+        """Verify git check-ignore protects .env, session files, and Firebase credentials."""
+        git_bin = shutil.which("git") or "git"
+        for secret_path in (
+            ".env",
+            ".env.production",
+            "chatlens_session.session",
+            "secrets/firebase-admin.json",
+        ):
+            res = subprocess.run(  # noqa: S603
+                [git_bin, "check-ignore", "-q", secret_path],
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Secret path '{secret_path}' is not ignored by git"
 
     def test_repository_files_have_no_active_secrets(self) -> None:
         """Scan all committed/working tree python, toml, yaml, json files for secret patterns."""
@@ -408,7 +425,13 @@ class TestVerificationScriptErrorPaths:
         self, *extra_args: str, cwd: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         cmd = [sys.executable, str(self.VERIFY_SCRIPT)] + list(extra_args)
-        return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd or PROJECT_ROOT)  # noqa: S603
+        return subprocess.run(  # noqa: S603
+            cmd,
+            capture_output=True,
+            text=True,
+            cwd=cwd or PROJECT_ROOT,
+            env=_clean_loopback_env(),
+        )
 
     def test_verify_deployment_offline_healthy(self) -> None:
         """Baseline check: verify_deployment.py --check-config passes cleanly with exit code 0."""
@@ -633,31 +656,33 @@ class TestVerificationScriptErrorPaths:
 
 
 class TestVerificationScriptBlindSpots:
-    """Empirical tests exposing blind spots in scripts/verify_deployment.py static checks."""
+    """Empirical tests verifying scripts/verify_deployment.py catches per-service defects."""
 
-    def test_blind_spot_missing_service_masked_by_depends_on(
+    def test_detects_missing_service_even_when_referenced_in_depends_on(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Expose: Deleting redis service block is masked if depends_on still references redis:."""
+        """Verify deleting redis service is caught even if depends_on still references redis."""
         import scripts.verify_deployment as vd
 
         monkeypatch.setattr(vd, "PROJECT_ROOT", tmp_path)
         monkeypatch.setattr(shutil, "which", lambda x: None)
 
         orig = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
-        lines = orig.splitlines(keepends=True)
-        redis_deleted = "".join(lines[:215] + lines[233:])
+        redis_deleted = re.sub(
+            r"^  redis:\n(?:    .*\n|\n)*?(?=^volumes:)",
+            "",
+            orig,
+            flags=re.MULTILINE,
+        )
         (tmp_path / "compose.yaml").write_text(redis_deleted, encoding="utf-8")
 
         errors = vd.check_compose_file()
-        assert not any("Required service 'redis' not declared" in e for e in errors), (
-            "Demonstrating blind spot: substring matching matches depends_on references"
-        )
+        assert any("Required service 'redis' not declared in compose.yaml" in e for e in errors)
 
-    def test_blind_spot_unlogged_service_passes_static_check(
+    def test_detects_unlogged_service_per_service(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Expose: Omitting logging from a service passes static check because 50m exists."""
+        """Verify omitting logging from a single service is caught per service."""
         import scripts.verify_deployment as vd
 
         monkeypatch.setattr(vd, "PROJECT_ROOT", tmp_path)
@@ -668,32 +693,22 @@ class TestVerificationScriptBlindSpots:
         (tmp_path / "compose.yaml").write_text(backend_unlogged, encoding="utf-8")
 
         errors = vd.check_compose_file()
-        assert not any("log rotation" in e.lower() for e in errors), (
-            "Demonstrating blind spot: global string search does not check per-service logging"
-        )
+        assert any("log rotation" in e.lower() for e in errors)
 
-    def test_blind_spot_missing_healthcheck_passes_when_other_services_have_it(
+    def test_detects_missing_healthcheck_per_service(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
-        """Expose: Removing healthcheck from frontend passes because 'healthcheck:' is in file."""
+        """Verify removing healthcheck from frontend is caught even when other services have it."""
+        import yaml
+
         import scripts.verify_deployment as vd
 
         monkeypatch.setattr(vd, "PROJECT_ROOT", tmp_path)
         monkeypatch.setattr(shutil, "which", lambda x: None)
 
-        orig = (PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8")
-        frontend_no_hc = re.sub(
-            r"healthcheck:\s+test:\s+\[\"CMD-SHELL\",\s+\"wget -q --spider.*?start_period:\s+5s\n",
-            "",
-            orig,
-            flags=re.DOTALL,
-        )
-        (tmp_path / "compose.yaml").write_text(frontend_no_hc, encoding="utf-8")
+        compose_data = yaml.safe_load((PROJECT_ROOT / "compose.yaml").read_text(encoding="utf-8"))
+        compose_data["services"]["chatlens-frontend"].pop("healthcheck", None)
+        (tmp_path / "compose.yaml").write_text(yaml.safe_dump(compose_data), encoding="utf-8")
 
         errors = vd.check_compose_file()
-        assert not any(
-            "Healthcheck block missing for service 'chatlens-frontend'" in e for e in errors
-        ), (
-            "Demonstrating blind spot: global 'healthcheck:' check evaluates to False "
-            "because other services have it"
-        )
+        assert any("Healthcheck block missing for service 'chatlens-frontend'" in e for e in errors)

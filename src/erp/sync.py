@@ -292,7 +292,9 @@ class AcademicERPSyncAgent:
         # 1. Attendance Scraping & Delta Detection
         try:
             raw_records = await klu_erp.get_attendance(
-                academic_year=self.academic_year, semester_id=self.semester_id
+                academic_year=self.academic_year,
+                semester_id=self.semester_id,
+                update_cache=False,
             )
             if raw_records:
                 records = [enrich_course_record(r) for r in raw_records]
@@ -339,11 +341,14 @@ class AcademicERPSyncAgent:
         # 2. Internal Marks Scraping & Delta Detection
         try:
             marks = await klu_erp.get_marks(
-                academic_year=self.academic_year, semester_id=self.semester_id
+                academic_year=self.academic_year,
+                semester_id=self.semester_id,
+                update_cache=False,
             )
             if marks:
                 marks_deltas = self._detect_marks_deltas(marks)
                 sync_result["marks_deltas"] = len(marks_deltas)
+                klu_erp._save_marks_cache(self.academic_year, self.semester_id, marks)
                 if marks_deltas:
                     try:
                         deduplicator.add_outbox_event(
@@ -387,6 +392,14 @@ class AcademicERPSyncAgent:
         except Exception as seat_err:
             logger.warning("Exam seating sync cycle failed", error=str(seat_err))
             sync_result["seating_error"] = str(seat_err)
+
+        if (
+            "attendance_error" in sync_result
+            and "marks_error" in sync_result
+            and "seating_error" in sync_result
+        ):
+            sync_result["success"] = False
+            sync_result["reason"] = "All ERP sync stages failed"
 
         deduplicator.meta_set("last_erp_sync_summary", json.dumps(sync_result))
         return sync_result

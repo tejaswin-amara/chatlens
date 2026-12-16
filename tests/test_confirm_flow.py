@@ -1,9 +1,17 @@
 import json
+import time
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from src.governance.policy_engine import PolicyEngine
 from src.ingestion.handlers import handle_bot_callback
+
+
+def _sign_cb(action: str, pid: int) -> str:
+    ts = int(time.time())
+    sig = PolicyEngine.generate_state_token(str(pid), ts)[:32]
+    return f"{action}:{pid}:{ts}:{sig}"
 
 
 @pytest.fixture
@@ -65,7 +73,7 @@ async def test_confirm_flow_approve(clean_db, mock_bot):
                     "from": {"id": 123},
                     "id": "cb_1",
                     "message": {"message_id": 456},
-                    "data": f"ok:{pid}",
+                    "data": _sign_cb("ok", pid),
                 }
             )
 
@@ -80,7 +88,7 @@ async def test_confirm_flow_approve(clean_db, mock_bot):
                     "from": {"id": 123},
                     "id": "cb_2",
                     "message": {"message_id": 456},
-                    "data": f"ok:{pid}",
+                    "data": _sign_cb("ok", pid),
                 }
             )
             # should tell it was already handled
@@ -116,7 +124,7 @@ async def test_confirm_flow_ignore(clean_db, mock_bot):
                     "from": {"id": 123},
                     "id": "cb_1",
                     "message": {"message_id": 456},
-                    "data": f"no:{pid}",
+                    "data": _sign_cb("no", pid),
                 }
             )
 
@@ -149,7 +157,12 @@ async def test_confirm_flow_expired(clean_db, mock_bot):
 
     with patch("src.ingestion.handlers.settings.owner_chat_id", 123):
         await handle_bot_callback(
-            {"from": {"id": 123}, "id": "cb_1", "message": {"message_id": 456}, "data": f"ok:{pid}"}
+            {
+                "from": {"id": 123},
+                "id": "cb_1",
+                "message": {"message_id": 456},
+                "data": _sign_cb("ok", pid),
+            }
         )
 
         ans, edit = mock_bot
@@ -185,7 +198,7 @@ async def test_confirm_flow_non_owner(clean_db, mock_bot):
                     "from": {"id": 999},  # Non-owner
                     "id": "cb_1",
                     "message": {"message_id": 456},
-                    "data": f"ok:{pid}",
+                    "data": _sign_cb("ok", pid),
                 }
             )
 
@@ -223,7 +236,7 @@ async def test_confirm_flow_failed_write(clean_db, mock_bot):
                     "from": {"id": 123},
                     "id": "cb_1",
                     "message": {"message_id": 456},
-                    "data": f"ok:{pid}",
+                    "data": _sign_cb("ok", pid),
                 }
             )
 
@@ -240,7 +253,7 @@ async def test_confirm_flow_missing_pending_row(clean_db, mock_bot):
                 "from": {"id": 123},
                 "id": "cb_1",
                 "message": {"message_id": 456},
-                "data": "ok:999",  # doesn't exist
+                "data": _sign_cb("ok", 999),  # doesn't exist
             }
         )
         ans, edit = mock_bot
@@ -292,13 +305,49 @@ async def test_confirm_flow_bot_edit_without_msg_id(clean_db, mock_bot):
                     "from": {"id": 123},
                     "id": "cb_1",
                     # no message object
-                    "data": f"ok:{pid}",
+                    "data": _sign_cb("ok", pid),
                 }
             )
 
             mock_apply.assert_called_once()
             ans, edit = mock_bot
             edit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_confirm_flow_rejects_unsigned_forged_and_malformed_callbacks(clean_db, mock_bot):
+    with patch("src.ingestion.handlers.settings.owner_chat_id", 123):
+        with patch("src.ingestion.handlers.apply_event", new_callable=AsyncMock) as mock_apply:
+            _, edit = mock_bot
+
+            # 1. Unsigned legacy ok:1
+            await handle_bot_callback(
+                {"from": {"id": 123}, "id": "cb_u", "message": {"message_id": 10}, "data": "ok:1"}
+            )
+            assert "unsigned" in edit.call_args.args[1].lower()
+
+            # 2. Malformed pid
+            await handle_bot_callback(
+                {
+                    "from": {"id": 123},
+                    "id": "cb_m",
+                    "message": {"message_id": 11},
+                    "data": "ok:notanint:12345:deadbeef",
+                }
+            )
+            assert "malformed" in edit.call_args.args[1].lower()
+
+            # 3. Forged signature
+            await handle_bot_callback(
+                {
+                    "from": {"id": 123},
+                    "id": "cb_f",
+                    "message": {"message_id": 12},
+                    "data": "ok:1:1700000000:00000000000000000000000000000000",
+                }
+            )
+            assert "signature" in edit.call_args.args[1].lower()
+            mock_apply.assert_not_called()
 
 
 @pytest.mark.asyncio

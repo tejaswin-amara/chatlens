@@ -1,4 +1,5 @@
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -106,15 +107,9 @@ class BotRateLimitedError(Exception):
         super().__init__(f"429:{retry_after}")
 
 
-BotRateLimited = BotRateLimitedError
-
-
 class BotConflictError(Exception):
     def __init__(self):
         super().__init__("409:Conflict")
-
-
-BotConflict = BotConflictError
 
 
 class BotError(Exception):
@@ -163,11 +158,10 @@ class BotClient:
             return True
 
         try:
-            cid_int = int(cid_str)
-            if cid_int < 0:
-                return True
+            if int(cid_str) < 0:
+                return False
         except ValueError:
-            pass
+            return False
 
         consent = deduplicator.meta_get(f"consent:{cid_str}")
         return consent is not None
@@ -180,10 +174,10 @@ class BotClient:
             if int(str(chat_id)) >= 0:
                 return True
         except ValueError:
-            return True
+            return False
 
         is_command = text.strip().startswith("/")
-        is_mention = "@" in text or "bot" in text.lower()
+        is_mention = "@" in text or bool(re.search(r"\bbot\b", text, re.IGNORECASE))
         return is_command or is_mention or is_high_confidence
 
     def _request(self, endpoint: str, data: dict | None = None, timeout: int = 30) -> dict:
@@ -227,7 +221,13 @@ class BotClient:
                 err_msg = err_msg.replace(self.token, "***")
             raise BotError(f"Telegram Bot Network Error: {err_msg}") from e
 
-    def _retry(self, endpoint: str, data: dict, timeout: int = 30):
+    def _retry(
+        self,
+        endpoint: str,
+        data: dict,
+        timeout: int = 30,
+        max_sleep: float = 60.0,
+    ):
         if data and "chat_id" in data:
             rate_limiter.throttle(data["chat_id"])
 
@@ -237,8 +237,8 @@ class BotClient:
             except BotRateLimitedError as e:
                 from src.utils.deduplication import deduplicator
 
-                pause_seconds = min(e.retry_after, 60)
-                backoff_until = time.time() + pause_seconds + 2
+                pause_seconds = min(e.retry_after, max_sleep)
+                backoff_until = time.time() + min(e.retry_after, 60) + 2
                 deduplicator.meta_set("telegram_backoff_until", str(backoff_until))
                 logger.warning(
                     "Telegram rate limited (429/FloodWait). Pausing for wait_seconds + 2",
@@ -246,17 +246,20 @@ class BotClient:
                     pause_seconds=pause_seconds,
                     attempt=attempt,
                 )
-                time.sleep(pause_seconds)
+                if pause_seconds > 0:
+                    time.sleep(pause_seconds)
+                else:
+                    raise
             except BotError as e:
-                import re
-
                 if "HTTPError" in str(e):
                     code_str = re.search(r"HTTPError (\d+):", str(e))
                     if code_str and int(code_str.group(1)) < 500:
                         raise e
-                time.sleep(2**attempt)
+                if max_sleep > 0:
+                    time.sleep(min(2**attempt, max_sleep))
             except Exception:
-                time.sleep(2**attempt)
+                if max_sleep > 0:
+                    time.sleep(min(2**attempt, max_sleep))
         return self._request(endpoint, data, timeout)
 
     @staticmethod
@@ -305,8 +308,16 @@ class BotClient:
             logger.warning("No chat_id or owner_chat_id configured for bot.send")
             return {"ok": False, "description": "No chat_id"}
 
+        try:
+            is_group = int(str(target_chat_id)) < 0
+        except ValueError:
+            logger.warning(
+                "Invalid target_chat_id blocked by [R-BAN-2]", target_chat_id=target_chat_id
+            )
+            return {"ok": False, "description": "Blocked: Invalid chat_id"}
+
         # [R-BAN-2] Verify contact consent for private chats
-        if not self.is_contact_consented(target_chat_id):
+        if not is_group and not self.is_contact_consented(target_chat_id):
             logger.warning(
                 "Unsolicited direct message blocked by [R-BAN-2]",
                 target_chat_id=target_chat_id,
@@ -314,7 +325,7 @@ class BotClient:
             return {"ok": False, "description": "Blocked: User has not consented via /start"}
 
         # [R-BAN-2] Verify group reply permissions
-        if not self.is_group_reply_permitted(target_chat_id, text):
+        if is_group and not self.is_group_reply_permitted(target_chat_id, text):
             logger.warning(
                 "Unsolicited group message blocked by [R-BAN-2]",
                 target_chat_id=target_chat_id,
@@ -407,7 +418,11 @@ class BotClient:
         chat_id: int | str | None = None,
     ) -> dict:
         target_chat_id = chat_id if chat_id is not None else settings.owner_chat_id
-        if parse_mode == "Markdown":
+        chosen_parse_mode = parse_mode
+        if not chosen_parse_mode and ("**" in text or "`" in text or "*" in text):
+            chosen_parse_mode = "Markdown"
+
+        if chosen_parse_mode == "Markdown":
             from src.formatting.markdown_safety import sanitize_markdown
 
             text = sanitize_markdown(text)
@@ -420,12 +435,12 @@ class BotClient:
             text = text[:3997] + "..."
 
         data: dict = {"chat_id": target_chat_id, "message_id": message_id, "text": text}
-        if parse_mode:
-            data["parse_mode"] = parse_mode
+        if chosen_parse_mode:
+            data["parse_mode"] = chosen_parse_mode
         try:
             return self._retry("editMessageText", data)
         except BotError as e:
-            if parse_mode and "400" in str(e):
+            if chosen_parse_mode and "400" in str(e):
                 data.pop("parse_mode", None)
                 if len(data.get("text", "")) > 4000:
                     data["text"] = data["text"][:3997] + "..."
@@ -465,17 +480,25 @@ class BotClient:
             logger.debug("Failed to set bot commands", error=str(e), scope=scope)
             return {"ok": False, "description": str(e)}
 
-    def get_updates(self, offset: int, timeout: int = 30) -> dict:
+    def get_updates(
+        self,
+        offset: int,
+        timeout: int = 30,
+        *,
+        max_sleep: float = 60.0,
+        conflict_sleep: float = 5.0,
+    ) -> dict:
         data = {
             "offset": offset,
             "timeout": timeout,
             "allowed_updates": ["callback_query", "message"],
         }
         try:
-            return self._retry("getUpdates", data, timeout=timeout + 5)
+            return self._retry("getUpdates", data, timeout=timeout + 5, max_sleep=max_sleep)
         except BotConflictError:
             logger.warning("Bot 409 Conflict. Another instance is running.")
-            time.sleep(5)
+            if conflict_sleep > 0:
+                time.sleep(conflict_sleep)
             return {"ok": True, "result": []}
 
 

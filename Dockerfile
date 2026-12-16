@@ -46,6 +46,6 @@ RUN chown -R appuser:appgroup /app
 USER appuser
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import sqlite3; conn = sqlite3.connect('spark.db'); conn.execute('PRAGMA integrity_check'); conn.close()" || exit 1
+  CMD python -c "import os, sqlite3; db = os.getenv('SPARK_DB', 'spark.db'); conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True); conn.execute('PRAGMA integrity_check'); conn.close()" || exit 1
 
 CMD ["python", "-m", "src.main"]

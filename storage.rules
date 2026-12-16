@@ -2,7 +2,9 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.get('allowlisted', false) == true;
     }
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
@@ -11,7 +13,10 @@ service firebase.storage {
     // User backups & chat exports capped at 50MB per file for Spark tier protection
     match /users/{userId}/{allPaths=**} {
       allow read: if isOwner(userId);
-      allow write: if isOwner(userId) && request.resource.size < 50 * 1024 * 1024;
+      allow create, update: if isOwner(userId) &&
+                              request.resource != null &&
+                              request.resource.size < 50 * 1024 * 1024;
+      allow delete: if isOwner(userId);
     }
 
     // Public demo samples

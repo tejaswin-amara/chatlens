@@ -12,6 +12,12 @@ class Message(Base):
     __table_args__ = (
         Index("idx_chat_timestamp", "chat_name", "timestamp"),
         Index("ux_messages_content_hash", "content_hash", unique=True),
+        Index(
+            "idx_messages_embedding",
+            "embedding",
+            postgresql_using="hnsw",
+            postgresql_ops={"embedding": "vector_cosine_ops"},
+        ),
     )
 
     id = Column(Integer, primary_key=True, index=True)

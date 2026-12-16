@@ -31,7 +31,7 @@
 The repository orchestrates two decoupled, high-performance operational components bridged via an asynchronous SQLite Outbox pattern:
 
 1. **SPARK PA Daemon (`src/`)**: A headless, read-only MTProto listener that ingests university course channels, sanitizes prompt injections, deterministically parses notices via sub-millisecond regexes, validates timetable constraints, and manages two-way synchronization with Google Calendar, Google Tasks, and Telegram.
-2. **ChatLens Platform (`chatlens-v2/`)**: A full-stack web application featuring a Next.js 16 (App Router + Turbopack) frontend, a FastAPI backend with PostgreSQL `pgvector`, and Celery workers performing batch `text-embedding-004` generation.
+2. **ChatLens Platform (`chatlens-v2/`)**: A full-stack web application featuring a Next.js 16 (App Router + Turbopack) frontend, a FastAPI backend with PostgreSQL `pgvector`, and Celery workers performing batch `gemini-embedding-001` (`768`-dim) generation.
 
 ```mermaid
 flowchart TD
@@ -68,7 +68,7 @@ flowchart TD
         API["FastAPI REST Backend<br/><code>(/api/academic/ribbon, /api/ask)</code>"]
         Hybrid["Hybrid RAG Retrieval<br/><code>(pgvector Cosine + tsvector)</code>"]
         RRF["Reciprocal Rank Fusion<br/><code>(k=60 + [M-2, M+2] Context)</code>"]
-        Celery["Celery Background Worker<br/><code>(Batch text-embedding-004)</code>"]
+        Celery["Celery Background Worker<br/><code>(Batch gemini-embedding-001)</code>"]
         WebUI["Next.js 16 Web Dashboard<br/><code>(Turbopack, Tailwind, Virtualized UI)</code>"]
     end
 
@@ -119,15 +119,15 @@ University engineering curricula feature composite Lecture (L), Tutorial (T), Pr
 📊 Live Academic Attendance & Safe Bunk Margins
 🕒 Term T05 • Updated: 14 Nov 2026, 20:15 IST
 
-• 🧠 GENAI (24CS2105A) — 90.48% 🟢 Safe
+• 🧠 GENAI (25CS2207E) — 90.48% 🟢 Safe
   ├ 📘 Lecture: 88.89% (16/18 hrs) [████████░░] 🟢 +0 safe
   └ 💻 Practical: 91.67% (22/24 hrs) [█████████░] 🟢 +2 safe
 
-• 🌐 CNNP (24CS2104A) — 80.00% 🟡 Borderline
+• 🌐 CNNP (25CS2208E) — 80.00% 🟡 Borderline
   ├ 📘 Lecture: 83.33% (20/24 hrs) [████████░░] 🟡 +0 safe (need 2 for 85%)
   └ 💻 Practical: 75.00% (12/16 hrs) [███████░░░] 🔴 0 safe (need 3 for 85%)
 
-• ⚙️ DLAC (24CS2103A) — 66.67% 🚨 DETENTION LOCKOUT
+• ⚙️ DLAC (25CS3112E) — 66.67% 🚨 DETENTION LOCKOUT
   ├ 📘 Lecture: 68.75% (11/16 hrs) [██████░░░░] 🔴 (need 8 for 75%)
   └ 🛠️ Skilling: 62.50% (5/8 hrs) [██████░░░░] 🔴 (need 5 for 75%)
   ⚠️ 13 classes needed to reach 75%, but only 8 classes remain before 28 Jan!
@@ -141,7 +141,7 @@ University engineering curricula feature composite Lecture (L), Tutorial (T), Pr
 The `/bunk` interactive command allows students to test future attendance hypothetical scenarios:
 
 ```text
-🧮 Predictive Attendance Simulator: GENAI (24CS2105A)
+🧮 Predictive Attendance Simulator: GENAI (25CS2207E)
 Current Status: 38/42 hrs (90.48%) • 18 Term Classes Remaining
 
 ┌───────────────────────────────────────┬────────────┬─────────────┐
@@ -167,7 +167,7 @@ flowchart LR
     end
 
     subgraph Dense["Dense Vector Search"]
-        E["text-embedding-004<br/>(768 dimensions)"]
+        E["gemini-embedding-001<br/>(768 dimensions)"]
         PV["pgvector Cosine Distance<br/><code>Message.embedding.cosine_distance()</code>"]
     end
 
@@ -248,7 +248,7 @@ Access the web dashboard at `https://localhost` (or your configured `DOMAIN`).
 #### Prerequisites
 - **Python**: 3.12 or newer
 - **uv**: Astral Python package manager (`pip install uv` or `curl -LsSf https://astral.sh/uv/install.sh | sh`)
-- **Node.js**: 20+ and `npm`
+- **Node.js**: 24+ and `npm`
 
 #### Setup
 ```bash

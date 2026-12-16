@@ -5,17 +5,61 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
+from datetime import datetime
 from typing import Any
 
 from src.config import settings
+from src.utils import clock
+
+_STOP_WORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "what",
+        "who",
+        "when",
+        "where",
+        "why",
+        "how",
+        "are",
+        "was",
+        "were",
+        "with",
+        "from",
+        "this",
+        "that",
+        "your",
+        "have",
+        "has",
+        "can",
+    }
+)
+
+
+def _query_terms(query: str) -> list[str]:
+    return [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2 and w not in _STOP_WORDS]
 
 
 class MessageDeduplicator:
     def __init__(self, ttl_seconds: int = 86400 * 7, db_path: str | None = None) -> None:
         self.ttl_seconds = ttl_seconds
         self._db_path = db_path
-        self._initialized = False
+        self._initialized_dbs: set[str] = set()
+        self._init_lock = threading.Lock()
+
+    @property
+    def _initialized(self) -> bool:
+        return self.db_path in self._initialized_dbs
+
+    @_initialized.setter
+    def _initialized(self, val: bool) -> None:
+        if val:
+            self._initialized_dbs.add(self.db_path)
+        else:
+            self._initialized_dbs.discard(self.db_path)
 
     @property
     def db_path(self) -> str:
@@ -24,7 +68,6 @@ class MessageDeduplicator:
     @db_path.setter
     def db_path(self, val: str | None) -> None:
         self._db_path = val
-        self._initialized = False
 
     def _get_raw_conn(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path, isolation_level=None)
@@ -36,14 +79,18 @@ class MessageDeduplicator:
         return contextlib.closing(conn)
 
     def _ensure_db(self) -> None:
-        if not self._initialized:
-            self._init_db()
+        target = self.db_path
+        if target not in self._initialized_dbs:
+            with self._init_lock:
+                if target not in self._initialized_dbs:
+                    self._init_db()
 
     def _get_conn(self) -> contextlib.AbstractContextManager[sqlite3.Connection]:
         self._ensure_db()
         return self._get_raw_conn()
 
     def _init_db(self) -> None:
+        target = self.db_path
         with self._get_raw_conn() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(
@@ -147,7 +194,7 @@ class MessageDeduplicator:
                     ON knowledge_docs (source);
                 """
             )
-            self._initialized = True
+            self._initialized_dbs.add(target)
 
     def _compute_hash(self, chat_id: int | str, message_id: int | str, content: str = "") -> str:
         raw_key = f"{chat_id}:{message_id}:{content.strip()}"
@@ -209,11 +256,10 @@ class MessageDeduplicator:
             conn.execute("UPDATE pending SET status = ? WHERE id = ?", (status, pid))
 
     def record_write(self, kind: str, event_id: str, prior_json: str) -> None:
-        with self._get_conn() as conn:
-            conn.execute(
-                "INSERT INTO writes (ts, kind, event_id, prior_json) VALUES (?, ?, ?, ?)",
-                (time.time(), kind, event_id, prior_json),
-            )
+        from src.utils.db import record_write as _db_record_write
+
+        self._ensure_db()
+        _db_record_write(kind, event_id, prior_json, db_path=self.db_path)
 
     def last_write(self) -> tuple[int, str, str, str] | None:
         with self._get_conn() as conn:
@@ -255,13 +301,17 @@ class MessageDeduplicator:
         return msg_hash
 
     def prune_expired(self, max_age_seconds: float | None = None) -> int:
-        """Prune expired seen hashes and old processed outbox/inbox events."""
+        """Prune expired seen hashes and stale historical records across tables."""
         ttl = self.ttl_seconds if max_age_seconds is None else max_age_seconds
-        cutoff = time.time() - ttl
+        now = time.time()
+        cutoff = now - ttl
+        month_ago = now - (86400 * 30)
+        quarter_ago = now - (86400 * 90)
+        audit_cutoff = now - (86400 * 180)
+        week_ago = now - (86400 * 7)
         with self._get_conn() as conn:
             cursor = conn.execute("DELETE FROM seen WHERE ts < ?", (cutoff,))
             pruned_seen = cursor.rowcount
-            month_ago = time.time() - (86400 * 30)
             conn.execute(
                 "DELETE FROM chatlens_outbox WHERE processed = 1 AND ts < ?",
                 (month_ago,),
@@ -270,6 +320,31 @@ class MessageDeduplicator:
                 "DELETE FROM chatlens_inbox WHERE status IN ('PROCESSED', 'REJECTED') AND ts < ?",
                 (month_ago,),
             )
+            conn.execute(
+                "DELETE FROM pending WHERE created < ? AND (status != 'PENDING' OR created < ?)",
+                (month_ago, month_ago),
+            )
+            conn.execute(
+                "DELETE FROM writes WHERE undone = 1 AND ts < ?",
+                (month_ago,),
+            )
+            conn.execute(
+                "DELETE FROM timetable_overrides WHERE created < ?",
+                (month_ago,),
+            )
+            conn.execute(
+                "DELETE FROM chat_messages WHERE ts < ?",
+                (quarter_ago,),
+            )
+            conn.execute(
+                "DELETE FROM meta WHERE key LIKE 'reminded:pending:%' AND CAST(value AS REAL) < ?",
+                (week_ago,),
+            )
+            with contextlib.suppress(sqlite3.Error):
+                conn.execute(
+                    "DELETE FROM governance_audit WHERE timestamp < ?",
+                    (audit_cutoff,),
+                )
             return pruned_seen
 
     def get_chat_state(self, chat_id: int) -> int | None:
@@ -317,6 +392,30 @@ class MessageDeduplicator:
             )
             row = conn.execute("SELECT calls FROM llm_budget WHERE day = ?", (day,)).fetchone()
             return int(row[0]) if row else 1
+
+    def check_and_increment_llm_budget(self, day: str, limit: int) -> bool:
+        """Atomically check daily LLM budget and increment if under limit."""
+        if limit <= 0:
+            return False
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute("SELECT calls FROM llm_budget WHERE day = ?", (day,)).fetchone()
+                current = int(row[0]) if row and row[0] is not None else 0
+                if current >= limit:
+                    conn.execute("ROLLBACK")
+                    return False
+                conn.execute(
+                    "INSERT INTO llm_budget (day, calls) VALUES (?, 1) "
+                    "ON CONFLICT(day) DO UPDATE SET calls = calls + 1",
+                    (day,),
+                )
+                conn.execute("COMMIT")
+                return True
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
 
     def record_override(
         self,
@@ -459,7 +558,7 @@ class MessageDeduplicator:
             return True
 
     def search_chat_messages(self, query: str, limit: int = 3) -> list[dict]:
-        words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2]
+        words = _query_terms(query)
         if not words:
             return []
         conditions = ["text LIKE ?" for _ in words]
@@ -467,7 +566,7 @@ class MessageDeduplicator:
             "SELECT chat_id, chat_name, message_id, sender_name, text, date, ts "
             f"FROM chat_messages WHERE {' OR '.join(conditions)} ORDER BY ts DESC LIMIT ?"
         )
-        params = [f"%{w}%" for w in words] + [limit * 3]
+        params = [f"%{w}%" for w in words] + [max(limit * 20, 100)]
         with self._get_conn() as conn:
             rows = conn.execute(sql, params).fetchall()
 
@@ -480,7 +579,7 @@ class MessageDeduplicator:
             if q_lower in t_lower:
                 score += 10
             c_name = r[1] or str(r[0])
-            d_val = r[5] or time.strftime("%Y-%m-%d", time.localtime(r[6]))
+            d_val = r[5] or datetime.fromtimestamp(r[6], tz=clock.IST).strftime("%Y-%m-%d")
             scored.append(
                 (
                     score,
@@ -522,7 +621,7 @@ class MessageDeduplicator:
             return True
 
     def search_knowledge_docs(self, query: str, limit: int = 3) -> list[dict]:
-        words = [w for w in re.findall(r"\w+", query.lower()) if len(w) > 2]
+        words = _query_terms(query)
         if not words:
             return []
         conditions = ["(text LIKE ? OR title LIKE ?)" for _ in words]
@@ -533,7 +632,7 @@ class MessageDeduplicator:
         params: list[Any] = []
         for w in words:
             params.extend([f"%{w}%", f"%{w}%"])
-        params.append(limit * 3)
+        params.append(max(limit * 20, 100))
 
         with self._get_conn() as conn:
             rows = conn.execute(sql, params).fetchall()

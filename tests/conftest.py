@@ -66,13 +66,17 @@ def isolate_spark_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     audit_logger.db_path = db_file
     audit_logger._ensure_schema()
 
-    if not settings.owner_chat_id:
-        monkeypatch.setattr(settings, "owner_chat_id", 12345678)
-    if not settings.bot_token:
-        monkeypatch.setattr(settings, "bot_token", SecretStr("bot123:mock_test_token"))
-    if not bot.token:
-        bot.token = "bot123:mock_test_token"
-        bot.base_url = "https://api.telegram.org/botbot123:mock_test_token"
+    # Unconditionally isolate host .env settings and loopback proxy overrides
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(settings, "owner_chat_id", 12345678)
+    monkeypatch.setattr(settings, "bot_token", SecretStr("bot123:mock_test_token"))
+    monkeypatch.setattr(settings, "google_sheet_id", "")
+    monkeypatch.setattr(settings, "google_calendar_id", "primary")
+    monkeypatch.setattr(settings, "erp_username", "")
+    monkeypatch.setattr(settings, "erp_password", SecretStr(""))
+    monkeypatch.setattr(bot, "token", "bot123:mock_test_token")
+    monkeypatch.setattr(bot, "base_url", "https://api.telegram.org/botbot123:mock_test_token")
 
     yield
     deduplicator.db_path = None

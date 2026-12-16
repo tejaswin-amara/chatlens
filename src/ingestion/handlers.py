@@ -7,7 +7,8 @@ import json
 import os
 import re
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any
 
 from telethon import TelegramClient, events
 
@@ -84,10 +85,18 @@ async def extract(client: TelegramClient, msg) -> tuple[ExtractedAcademicEvent |
             logger.warning("Voice message exceeds 5MB limit", size=file_size)
         else:
             try:
+                voice_mime = (
+                    getattr(msg.document, "mime_type", None) or "audio/ogg"
+                    if (not msg.voice and msg.document)
+                    else "audio/ogg"
+                )
                 media_bytes = await client.download_media(msg, file=bytes)
                 if media_bytes:
                     parsed_event = await asyncio.to_thread(
-                        ai_extractor.extract_from_voice, media_bytes, msg.date
+                        ai_extractor.extract_from_voice,
+                        media_bytes,
+                        mime_type=voice_mime,
+                        message_date=msg.date,
                     )
             except Exception as e:
                 logger.error("Failed voice extraction", error=str(e))
@@ -106,8 +115,8 @@ async def extract(client: TelegramClient, msg) -> tuple[ExtractedAcademicEvent |
                     parsed_event = await asyncio.to_thread(
                         ai_extractor.extract_from_media,
                         media_bytes,
-                        mime_type,
-                        msg.date,
+                        mime_type=mime_type,
+                        message_date=msg.date,
                     )
             except Exception as e:
                 logger.error("Failed media vision extraction", error=str(e))
@@ -371,12 +380,14 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
 
     chat_name = "Unknown"
     sender_name = "Unknown"
+    chat = None
     try:
         chat = await msg.get_chat() if hasattr(msg, "get_chat") else getattr(msg, "chat", None)
         chat_name = getattr(chat, "title", None) or getattr(chat, "username", None) or str(chat_id)
     except Exception:
         chat_name = str(chat_id)
 
+    sender = None
     try:
         sender = (
             await msg.get_sender() if hasattr(msg, "get_sender") else getattr(msg, "sender", None)
@@ -390,7 +401,8 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
 
     from src.governance.audit import audit_logger
     from src.governance.guards import input_guard
-    from src.governance.policy_engine import ActionTier, PolicyVerdict, policy_engine
+    from src.governance.policy_engine import ActionTier, PolicyEngine, PolicyVerdict, policy_engine
+    from src.utils import clock
 
     raw_date = getattr(msg, "date", None)
     msg_ts = raw_date.timestamp() if raw_date and hasattr(raw_date, "timestamp") else time.time()
@@ -438,7 +450,7 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
 
     if msg_text.strip():
         date_str = (
-            raw_date.strftime("%Y-%m-%d %H:%M")
+            clock.to_ist(raw_date).strftime("%Y-%m-%d %H:%M")
             if raw_date and hasattr(raw_date, "strftime")
             else ""
         )
@@ -447,7 +459,7 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
             chat_name=chat_name,
             message_id=getattr(msg, "id", 0),
             sender_name=sender_name,
-            text=msg_text.strip(),
+            text=untrusted_input.content.strip(),
             date=date_str,
             ts=msg_ts,
         )
@@ -470,8 +482,7 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
             return
 
     if not parsed_event or parsed_event.intent == "UNKNOWN":
-        if settings.spark_mode != "dry":
-            deduplicator.mark_processed(chat_id, msg.id, msg_text)
+        deduplicator.mark_processed(chat_id, msg.id, msg_text)
         return
 
     # Canonicalize course
@@ -510,13 +521,30 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
     timetable_ready = timetable is not None and not timetable.meta.sample
     verdict = tt.validate(parsed_event, timetable)
 
-    decision = decide(
-        settings.spark_mode, source or "unknown", parsed_event.intent, verdict.ok, timetable_ready
+    tt_validated_for_policy = verdict.ok and (
+        timetable_ready or parsed_event.intent != "ROOM_OVERRIDE"
     )
+    policy_res = policy_engine.evaluate(
+        untrusted_input,
+        intent=parsed_event.intent,
+        source=source or "unknown",
+        timetable_validated=tt_validated_for_policy,
+        spark_mode=settings.spark_mode,
+        action_payload=evt_key,
+    )
+    if settings.spark_mode == "dry" or policy_res.verdict == PolicyVerdict.REJECTED:
+        decision = Decision.DRY_RUN
+    elif not verdict.ok:
+        decision = Decision.REVIEW
+    elif policy_res.verdict == PolicyVerdict.CONFIRMATION_PENDING:
+        decision = Decision.CONFIRM
+    else:
+        decision = Decision.AUTO
 
     if decision == Decision.DRY_RUN:
         execution_status = "DRY_RUN"
         details_list = ["Would execute"]
+        deduplicator.mark_processed(chat_id, msg.id, msg_text)
         try:
             await asyncio.to_thread(
                 sheets_logger.append_audit_log,
@@ -589,6 +617,7 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
             "event": parsed_event.model_dump(),
             "source": source,
             "chat_id": chat_id,
+            "event_id": event_id,
         }
         pid = deduplicator.add_pending(json.dumps(wrapper))
 
@@ -599,9 +628,11 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
             reason=verdict.reason or "",
             is_confirmation=True,
         )
+        cb_ts = int(time.time())
+        cb_sig = PolicyEngine.generate_state_token(str(pid), cb_ts)[:32]
         buttons = [
-            {"text": "✅ Apply", "callback_data": f"ok:{pid}"},
-            {"text": "❌ Ignore", "callback_data": f"no:{pid}"},
+            {"text": "✅ Apply", "callback_data": f"ok:{pid}:{cb_ts}:{cb_sig}"},
+            {"text": "❌ Ignore", "callback_data": f"no:{pid}:{cb_ts}:{cb_sig}"},
         ]
         if settings.bot_token and settings.owner_chat_id:
             await asyncio.to_thread(bot.send, text, buttons=buttons)
@@ -678,7 +709,7 @@ async def process_message(client: TelegramClient, chat_id: int, msg) -> None:
                 "sender_id": sender_id,
                 "sender_name": sender_name,
                 "msg_id": getattr(msg, "id", 0),
-                "text": msg_text,
+                "text": untrusted_input.content,
                 "intent": parsed_event.intent,
                 "course_name": parsed_event.course_name,
                 "course_code": parsed_event.course_code,
@@ -744,8 +775,35 @@ async def handle_bot_callback(query: dict) -> None:
     if not data.startswith("ok:") and not data.startswith("no:"):
         return
 
-    action, pid_str = data.split(":")
-    pid = int(pid_str)
+    from src.governance.audit import audit_logger
+    from src.governance.policy_engine import PolicyEngine, PolicyVerdict
+
+    parts = data.split(":")
+    if len(parts) != 4:
+        logger.warning("Rejected unsigned or malformed callback", cb_data=data)
+        if msg_id:
+            await asyncio.to_thread(
+                bot.edit, int(msg_id), "⚠️ Invalid or unsigned callback request."
+            )
+        return
+
+    action, pid_str, ts_str, sig = parts
+    try:
+        pid = int(pid_str)
+        cb_ts: int | float = int(ts_str) if ts_str.isdigit() else float(ts_str)
+    except ValueError:
+        logger.warning("Rejected callback with non-numeric id/ts", cb_data=data)
+        if msg_id:
+            await asyncio.to_thread(bot.edit, int(msg_id), "⚠️ Malformed callback payload.")
+        return
+
+    if not PolicyEngine.verify_state_token(str(pid), cb_ts, sig, allow_short=True):
+        logger.warning("Rejected callback with invalid HMAC signature", pid=pid)
+        if msg_id:
+            await asyncio.to_thread(
+                bot.edit, int(msg_id), "⚠️ Invalid or tampered callback signature."
+            )
+        return
 
     row = deduplicator.get_pending(pid)
     if not row:
@@ -768,13 +826,13 @@ async def handle_bot_callback(query: dict) -> None:
             )
         return
 
+    wrapper = json.loads(event_json)
+    audit_event_id = wrapper.get("event_id") or f"pending:{pid}"
+
     if action == "no":
         deduplicator.finish_pending(pid, "IGNORED")
-        from src.governance.audit import audit_logger
-        from src.governance.policy_engine import PolicyVerdict
-
         audit_logger.update_verdict(
-            event_id=f"pending:{pid}",
+            event_id=audit_event_id,
             verdict=PolicyVerdict.REJECTED,
             approver_id=str(sender_id),
             details="Rejected by human owner via Telegram inline callback",
@@ -788,7 +846,6 @@ async def handle_bot_callback(query: dict) -> None:
             await asyncio.to_thread(bot.edit, int(msg_id), "⚠️ This request was already handled.")
         return
 
-    wrapper = json.loads(event_json)
     event_dict = wrapper["event"]
     parsed_event = ExtractedAcademicEvent(**event_dict)
 
@@ -805,11 +862,8 @@ async def handle_bot_callback(query: dict) -> None:
             await asyncio.to_thread(bot.edit, int(msg_id), result_text)
     else:
         deduplicator.finish_pending(pid, "APPROVED")
-        from src.governance.audit import audit_logger
-        from src.governance.policy_engine import PolicyVerdict
-
         audit_logger.update_verdict(
-            event_id=f"pending:{pid}",
+            event_id=audit_event_id,
             verdict=PolicyVerdict.ALLOWED,
             approver_id=str(sender_id),
             details=f"Approved by human owner via Telegram inline callback | {execution_status}",
@@ -910,6 +964,20 @@ async def handle_undo_command(msg: dict) -> None:
 
 
 _active_client: TelegramClient | None = None
+_background_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _track_background_task(task: asyncio.Task[Any]) -> None:
+    _background_tasks.add(task)
+
+    def _on_done(t: asyncio.Task[Any]) -> None:
+        _background_tasks.discard(t)
+        if not t.cancelled():
+            exc = t.exception()
+            if exc is not None:
+                logger.warning("Handler background task failed", error=str(exc))
+
+    task.add_done_callback(_on_done)
 
 
 async def handle_bot_command(msg: dict) -> None:
@@ -1121,11 +1189,9 @@ async def handle_bot_command(msg: dict) -> None:
         await asyncio.to_thread(bot.send, schedule_text)
 
     elif cmd == "/tomorrow":
-        import datetime
-
         from src.utils import clock
 
-        tomorrow = clock.today_ist() + datetime.timedelta(days=1)
+        tomorrow = clock.today_ist() + timedelta(days=1)
         schedule_text = format_day_schedule(tomorrow, now_dt=None)
         await asyncio.to_thread(bot.send, schedule_text)
 
@@ -1146,11 +1212,11 @@ async def handle_bot_command(msg: dict) -> None:
         await asyncio.to_thread(bot.send, reply)
 
     elif cmd in ("/courses", "/course"):
-        from src.formatting.templates import get_courses_navigation_buttons, render_courses_card
+        from src.formatting.templates import get_standard_navigation_buttons, render_courses_card
         from src.timetable import COURSE_METADATA
 
         reply = render_courses_card(COURSE_METADATA, term="T05", cluster=4, total_credits=15)
-        buttons = get_courses_navigation_buttons()
+        buttons = get_standard_navigation_buttons(include_courses=True)
         await asyncio.to_thread(bot.send, reply, buttons=buttons)
 
     elif cmd == "/attendance":
@@ -1337,15 +1403,28 @@ async def handle_bot_command(msg: dict) -> None:
         await asyncio.to_thread(bot.send, reply, buttons=buttons)
 
     elif cmd in ("/exam", "/exams", "/viva"):
-        reply = (
-            "📝 **ESD & IoT Lab Exams & Defence (Section S-10)**:\n\n"
-            "• **Lab In-Sem Exam**: 15 Oct 2026, 10:00 AM – 11:40 AM (P3-P4)\n"
-            "  - Room: `103` | Faculty: Dr. Dinesh Kumar\n\n"
-            "• **Project Defence & Demonstration**: 16 Oct 2026, 10:00 AM – 11:40 AM (P3-P4)\n"
-            "  - Room: `14D` | Faculty: Dr. Dinesh Kumar | Lab Tech: Ms. Swathi\n\n"
-            "💡 *Tip: Use `/ask <question>` (e.g. `/ask thermistor viva`) to review prep!*"
+        from src.academic_calendar import load_calendar
+
+        cal = load_calendar()
+        t05_events = (cal.events or {}).get("T05", []) if cal else []
+        exam_milestones = ("mid-term", "lab exam", "sem-end lab exam", "sem-end")
+        lines = ["📝 **Trimester 5 (T05) Exam & Assessment Schedule (S-10/S-11)**:\n"]
+        found = False
+        for ev in t05_events:
+            if ev.milestone.lower() in exam_milestones:
+                found = True
+                date_range = (
+                    f"{ev.start_date.strftime('%d %b %Y')} – {ev.end_date.strftime('%d %b %Y')}"
+                    if ev.start_date != ev.end_date
+                    else ev.start_date.strftime("%d %b %Y")
+                )
+                lines.append(f"• **{ev.name}**: `{date_range}`")
+        if not found:
+            lines.append("• No upcoming exam dates loaded; check `academic_calendar_2026_27.toml`.")
+        lines.append(
+            "\n💡 *Tip: Use `/ask <question>` for viva/exam prep or `/sync` for ERP seating.*"
         )
-        await asyncio.to_thread(bot.send, reply)
+        await asyncio.to_thread(bot.send, "\n".join(lines))
 
     elif cmd == "/ask":
         query_text = text[len(cmd) :].strip()
@@ -1466,7 +1545,7 @@ async def handle_bot_command(msg: dict) -> None:
             await asyncio.to_thread(bot.send, reply)
             from src.erp import klu_erp
 
-            asyncio.create_task(klu_erp.get_attendance())
+            _track_background_task(asyncio.create_task(klu_erp.get_attendance()))
         else:
             await asyncio.to_thread(bot.send, "⚠️ Could not retrieve attendance from KL ERP.")
 
@@ -1482,6 +1561,7 @@ async def handle_bot_command(msg: dict) -> None:
     elif cmd in ("/quarantine", "/quarantined"):
         from src.governance.audit import audit_logger
         from src.governance.policy_engine import PolicyVerdict
+        from src.utils import clock
 
         records = audit_logger.get_audit_trail(limit=5, verdict=PolicyVerdict.QUARANTINED.value)
         if not records:
@@ -1492,7 +1572,9 @@ async def handle_bot_command(msg: dict) -> None:
             lines = [f"🛡️ **Quarantine Console** ({len(records)} recent isolated events):\n"]
             for r in records:
                 ev_short = r["event_id"][:8]
-                ts_str = time.strftime("%d %b %H:%M", time.localtime(r["timestamp"]))
+                ts_str = datetime.fromtimestamp(r["timestamp"], tz=clock.IST).strftime(
+                    "%d %b %H:%M"
+                )
                 lines.append(
                     f"• **ID `{ev_short}`** ({ts_str})\n"
                     f"  - Sender: `{r['sender_id']}` in Chat `{r['channel_id']}`\n"
@@ -1519,10 +1601,14 @@ async def handle_bot_command(msg: dict) -> None:
             else:
                 rec = audit_logger.get_record(target_id)
 
+            from src.utils import clock
+
             if not rec:
                 await asyncio.to_thread(bot.send, f"⚠️ Quarantine record `{target_id}` not found.")
             else:
-                ts_val = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rec["timestamp"]))
+                ts_val = datetime.fromtimestamp(rec["timestamp"], tz=clock.IST).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
                 info = (
                     f"🔍 **Quarantine Record Inspection**\n\n"
                     f"• **Event ID**: `{rec['event_id']}`\n"
@@ -1618,6 +1704,7 @@ async def handle_bot_command(msg: dict) -> None:
 
 
 async def catch_up_chats(client: TelegramClient, days: int = 7, full_rescan: bool = False) -> int:
+    from src.governance.guards import input_guard
     from src.utils import clock
 
     total_scanned = 0
@@ -1650,7 +1737,7 @@ async def catch_up_chats(client: TelegramClient, days: int = 7, full_rescan: boo
                 if txt.strip() and not is_out:
                     m_date = getattr(msg, "date", None)
                     d_str = (
-                        m_date.strftime("%Y-%m-%d %H:%M")
+                        clock.to_ist(m_date).strftime("%Y-%m-%d %H:%M")
                         if m_date and hasattr(m_date, "strftime")
                         else ""
                     )
@@ -1659,15 +1746,27 @@ async def catch_up_chats(client: TelegramClient, days: int = 7, full_rescan: boo
                         if m_date and hasattr(m_date, "timestamp")
                         else time.time()
                     )
-                    deduplicator.store_chat_message(
-                        chat_id=chat_id,
-                        chat_name=str(chat_id),
-                        message_id=getattr(msg, "id", 0),
-                        sender_name="",
-                        text=txt.strip(),
-                        date=d_str,
-                        ts=m_ts,
+                    sender_id = getattr(msg, "sender_id", 0) or 0
+                    is_owner = bool(
+                        settings.owner_chat_id and str(sender_id) == str(settings.owner_chat_id)
                     )
+                    wrapped = input_guard.sanitize_and_wrap(
+                        channel_id=chat_id,
+                        sender_id=sender_id,
+                        text=txt,
+                        timestamp=m_ts,
+                        is_owner=is_owner,
+                    )
+                    if not wrapped.quarantined:
+                        deduplicator.store_chat_message(
+                            chat_id=chat_id,
+                            chat_name=str(chat_id),
+                            message_id=getattr(msg, "id", 0),
+                            sender_name="",
+                            text=wrapped.content.strip(),
+                            date=d_str,
+                            ts=m_ts,
+                        )
                 if getattr(msg, "date", None) and msg.date >= cutoff and not is_out:
                     await process_message(client, chat_id, msg)
                     total_scanned += 1

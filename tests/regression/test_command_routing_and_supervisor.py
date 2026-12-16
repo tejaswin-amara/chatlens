@@ -17,6 +17,11 @@ import pytest
 
 from src.config import settings
 from src.ingestion.handlers import handle_bot_command
+from tests.helpers import (
+    preserve_daemon_lifecycle_fixture,
+    run_ps_script,
+    wait_for_daemon_running,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "run_daemon.ps1"
@@ -236,70 +241,18 @@ def test_difflib_similarity_ratios_mathematical_oracle():
 # SECTION 2: Empirically Stress-Test scripts/run_daemon.ps1
 # ==============================================================================
 
-# Skip PowerShell execution tests on non-Windows platforms
+# Skip PowerShell execution tests on non-Windows platforms and serialize supervisor group
 pytestmark_win32 = pytest.mark.skipif(
     sys.platform != "win32",
     reason="PowerShell supervisor tests require Windows environment",
 )
-
-
-def run_ps_script(args: list[str], timeout: float = 20.0) -> subprocess.CompletedProcess[str]:
-    """Execute run_daemon.ps1 via powershell.exe with specified arguments."""
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(SCRIPT_PATH),
-    ] + args
-    return subprocess.run(  # noqa: S603
-        cmd,
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
-def wait_for_daemon_running(
-    proc: subprocess.Popen[str] | subprocess.Popen[bytes],
-    timeout: float = 8.0,
-) -> subprocess.CompletedProcess[str]:
-    """Resiliently poll until child daemon process is active and visible."""
-    deadline = time.time() + timeout
-    last_res = None
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Child process exited prematurely with code {proc.returncode}")
-        res = run_ps_script(["-Status"])
-        last_res = res
-        if (
-            res.returncode == 0
-            and "Daemon Process : RUNNING" in res.stdout
-            and str(proc.pid) in res.stdout
-        ):
-            return res
-        time.sleep(0.1)
-    stdout_snip = last_res.stdout if last_res else "None"
-    raise TimeoutError(
-        f"Process {proc.pid} did not become visible to supervisor within {timeout}s. "
-        f"Last status:\n{stdout_snip}"
-    )
+xdist_supervisor = pytest.mark.xdist_group("spark_supervisor")
 
 
 @pytest.fixture(scope="module", autouse=True)
 def preserve_daemon_lifecycle():
     """Ensure host production daemon is restored after supervisor tests finish."""
-    if sys.platform != "win32":
-        yield
-        return
-    status_proc = run_ps_script(["-Status"])
-    was_running = "RUNNING" in status_proc.stdout
-    yield
-    if was_running:
-        run_ps_script(["-Background"])
+    yield from preserve_daemon_lifecycle_fixture()
 
 
 @pytest.fixture(autouse=True)
@@ -319,6 +272,7 @@ def clean_daemon_environment():
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_status_when_stopped():
     """MANDATE 2: Test -Status when stopped."""
     res = run_ps_script(["-Status"])
@@ -329,10 +283,11 @@ def test_supervisor_status_when_stopped():
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_status_when_running():
     """MANDATE 2: Test -Status when running."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(20)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -346,6 +301,7 @@ def test_supervisor_status_when_running():
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_healthcheck_healthy_db(tmp_path):
     """MANDATE 2: Test -HealthCheck with healthy DB."""
     healthy_db = tmp_path / "healthy.db"
@@ -356,7 +312,7 @@ def test_supervisor_healthcheck_healthy_db(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(20)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -371,12 +327,13 @@ def test_supervisor_healthcheck_healthy_db(tmp_path):
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_healthcheck_missing_db(tmp_path):
     """MANDATE 2: Test -HealthCheck with missing DB."""
     missing_db = tmp_path / "nonexistent.db"
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(20)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -390,13 +347,14 @@ def test_supervisor_healthcheck_missing_db(tmp_path):
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_healthcheck_corrupt_db(tmp_path):
     """MANDATE 2: Test -HealthCheck with corrupt DB."""
     corrupt_db = tmp_path / "corrupt.db"
     corrupt_db.write_bytes(b"garbage not a valid sqlite 3 header at all")
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(20)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(20)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -410,12 +368,13 @@ def test_supervisor_healthcheck_corrupt_db(tmp_path):
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_stop_when_pid_file_exists(tmp_path):
     """MANDATE 2: Test -Stop when PID file exists."""
     PID_FILE.parent.mkdir(parents=True, exist_ok=True)
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(30)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -444,13 +403,14 @@ def test_supervisor_stop_when_pid_file_exists(tmp_path):
 
 
 @pytestmark_win32
+@xdist_supervisor
 def test_supervisor_stop_when_pid_file_missing():
     """MANDATE 2: Test -Stop when PID file is missing."""
     if PID_FILE.exists():
         PID_FILE.unlink(missing_ok=True)
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(30)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:

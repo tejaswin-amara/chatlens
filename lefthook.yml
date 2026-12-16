@@ -20,6 +20,13 @@ pre-commit:
 pre-push:
   parallel: false
   commands:
+    governance:
+      run: >
+        uv run python scripts/check_adrs.py &&
+        uv run python scripts/harvest_debt.py &&
+        uv run python scripts/lint_migration.py &&
+        uv run python scripts/scan_motion.py &&
+        uv run python scripts/verify_deployment.py --check-config
     mypy:
       run: uv run mypy src scripts benchmarks chatlens-v2/backend
     pytest:
@@ -27,6 +34,9 @@ pre-push:
     frontend-typecheck:
       root: chatlens-v2/frontend
       run: npx tsc --noEmit
+    frontend-lint:
+      root: chatlens-v2/frontend
+      run: npm run lint
     frontend-test:
       root: chatlens-v2/frontend
-      run: npm run test -- --run
+      run: npm test -- --run
