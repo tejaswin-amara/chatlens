@@ -4,8 +4,9 @@ Tests scripts/run_daemon.ps1 and F3.1-F3.3 requirements:
 - PowerShell 5.1 syntax and parameter compatibility.
 - Single-instance detection with Get-CimInstance Win32_Process (no Get-Process.CommandLine).
 - Parameters: -Background, -HealthCheck, -Status, -Stop.
-- HealthCheck validation: running process, SQLite integrity, heartbeat freshness (< 1800s).
-- Startup debounce unit tests for src/main.py meta table interaction.
+- HealthCheck validation: running process, SQLite integrity, heartbeat freshness (< 180s).
+- Exit code 2 halt2 sentinel protocol for run_daemon.ps1 and watchdog.ps1.
+- Startup debounce unit tests for src.main.should_send_startup_notify.
 """
 
 from __future__ import annotations
@@ -19,91 +20,32 @@ from pathlib import Path
 import pytest
 
 from src.utils.deduplication import MessageDeduplicator
+from tests.helpers import (
+    preserve_daemon_lifecycle_fixture,
+    run_ps_command,
+    run_ps_script,
+    wait_for_daemon_running,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "run_daemon.ps1"
+WATCHDOG_SCRIPT = REPO_ROOT / "scripts" / "watchdog.ps1"
+HALT2_FILE = REPO_ROOT / "logs" / "spark_daemon.halt2"
 
-# Skip PowerShell execution tests on non-Windows platforms
-pytestmark = pytest.mark.skipif(
-    sys.platform != "win32",
-    reason="PowerShell supervisor tests are specific to Windows environments",
-)
+# Skip PowerShell execution tests on non-Windows platforms and serialize across xdist
+pytestmark = [
+    pytest.mark.skipif(
+        sys.platform != "win32",
+        reason="PowerShell supervisor tests are specific to Windows environments",
+    ),
+    pytest.mark.xdist_group("spark_supervisor"),
+]
 
 
 @pytest.fixture(scope="module", autouse=True)
 def preserve_daemon_lifecycle():
     """Ensure the production daemon is safely preserved and restored after tests finish."""
-    status_proc = run_ps_script(["-Status"])
-    was_running = "RUNNING" in status_proc.stdout
-    yield
-    if was_running:
-        run_ps_script(["-Background"])
-
-
-def run_ps_script(args: list[str], timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
-    """Execute run_daemon.ps1 via powershell.exe with specified arguments."""
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(SCRIPT_PATH),
-    ] + args
-    return subprocess.run(  # noqa: S603
-        cmd,
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
-def run_ps_command(command: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
-    """Execute an arbitrary PowerShell command."""
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        command,
-    ]
-    return subprocess.run(  # noqa: S603
-        cmd,
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
-
-
-def wait_for_daemon_running(
-    proc: subprocess.Popen[str] | subprocess.Popen[bytes],
-    timeout: float = 5.0,
-) -> subprocess.CompletedProcess[str]:
-    """Resiliently poll until child daemon process is active and visible."""
-    deadline = time.time() + timeout
-    last_res = None
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            raise RuntimeError(f"Child process exited prematurely with code {proc.returncode}")
-        res = run_ps_script(["-Status"])
-        last_res = res
-        if (
-            res.returncode == 0
-            and "Daemon Process : RUNNING" in res.stdout
-            and str(proc.pid) in res.stdout
-        ):
-            return res
-        time.sleep(0.05)
-    stdout_snip = last_res.stdout if last_res else "None"
-    raise TimeoutError(
-        f"Process {proc.pid} did not become visible to supervisor within {timeout}s. "
-        f"Last status:\n{stdout_snip}"
-    )
+    yield from preserve_daemon_lifecycle_fixture()
 
 
 # ==============================================================================
@@ -134,13 +76,25 @@ def test_run_daemon_syntax_valid_powershell_5_1():
     assert "SYNTAX_OK" in res.stdout
 
 
-def test_run_daemon_no_legacy_get_process_commandline():
-    """Verify scripts/run_daemon.ps1 does not use broken Get-Process.CommandLine."""
-    content = SCRIPT_PATH.read_text(encoding="utf-8")
-    assert 'Get-Process -Name "python"' not in content
-    assert "Get-Process.CommandLine" not in content
-    assert '$_.CommandLine -match "src\\.main"' in content
-    assert "Get-CimInstance Win32_Process" in content
+def test_run_daemon_strict_process_matching():
+    """Verify run_daemon.ps1 matches `-m src.main` and ignores unrelated `src.main` args."""
+    decoy = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(15)", "pytest_decoy_src.main"],
+        cwd=str(REPO_ROOT),
+    )
+    target = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        cwd=str(REPO_ROOT),
+    )
+    try:
+        res = wait_for_daemon_running(target)
+        assert str(target.pid) in res.stdout
+        assert str(decoy.pid) not in res.stdout
+    finally:
+        decoy.kill()
+        decoy.wait()
+        target.kill()
+        target.wait()
 
 
 def test_run_daemon_parameters_defined():
@@ -185,7 +139,7 @@ def test_status_when_daemon_stopped():
 def test_status_when_daemon_running():
     """Verify -Status returns exit 0 and reports RUNNING with PID when daemon is active."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -222,6 +176,7 @@ def test_stop_terminates_running_process():
             "-c",
             "import time, pathlib; stop = pathlib.Path('logs/spark_daemon.stop'); "
             "[time.sleep(0.05) for _ in range(600) if not stop.exists()]",
+            "-m",
             "src.main",
         ],
         cwd=str(REPO_ROOT),
@@ -250,7 +205,7 @@ def test_stop_terminates_running_process():
 def test_stop_force_kill_when_unresponsive():
     """Verify -Stop force-terminates when daemon ignores graceful stop file."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -303,7 +258,7 @@ def test_healthcheck_fails_when_database_missing(tmp_path):
     """Health check must exit 1 when specified database does not exist."""
     missing_db = tmp_path / "missing.db"
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -322,7 +277,7 @@ def test_healthcheck_fails_when_database_corrupted(tmp_path):
     corrupt_db.write_bytes(b"not a valid sqlite database file header garbage")
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -344,7 +299,7 @@ def test_healthcheck_fails_when_heartbeat_missing(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -358,9 +313,9 @@ def test_healthcheck_fails_when_heartbeat_missing(tmp_path):
 
 
 def test_healthcheck_fails_when_heartbeat_stale(tmp_path):
-    """Health check must exit 1 when heartbeat timestamp is older than 1800s."""
+    """Health check must exit 1 when heartbeat timestamp is older than 180s."""
     test_db = tmp_path / "stale_meta.db"
-    stale_ts = str(time.time() - 2500)  # > 1800s
+    stale_ts = str(time.time() - 300)  # > 180s
     conn = sqlite3.connect(test_db)
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("INSERT INTO meta VALUES ('last_heartbeat', ?)", (stale_ts,))
@@ -368,7 +323,7 @@ def test_healthcheck_fails_when_heartbeat_stale(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -383,7 +338,7 @@ def test_healthcheck_fails_when_heartbeat_stale(tmp_path):
 
 
 def test_healthcheck_passes_when_heartbeat_fresh(tmp_path):
-    """Health check must exit 0 when daemon is running, DB intact, and heartbeat < 1800s."""
+    """Health check must exit 0 when daemon is running, DB intact, and heartbeat < 180s."""
     test_db = tmp_path / "fresh_meta.db"
     fresh_ts = str(time.time() - 45)  # 45s ago
     conn = sqlite3.connect(test_db)
@@ -393,7 +348,7 @@ def test_healthcheck_passes_when_heartbeat_fresh(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -419,7 +374,7 @@ def test_healthcheck_passes_with_fresh_startup_notify_ts(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -447,7 +402,7 @@ def test_healthcheck_selects_most_recent_timestamp(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -469,7 +424,7 @@ def test_healthcheck_selects_most_recent_timestamp(tmp_path):
 def test_background_duplicate_suppression():
     """Verify -Background suppresses launch if a daemon process is already running."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -507,41 +462,57 @@ def test_meta_table_crud_and_concurrency(tmp_path):
     assert dedup.meta_get("last_startup_notify_ts") == new_ts
 
 
-def test_debounce_evaluation_scenarios(tmp_path):
-    """Unit test for the exact debounce evaluation algorithm used in src/main.py:233-241."""
+def test_supervisor_exit_code_2_writes_halt2_sentinel():
+    """Supervisor must write logs/spark_daemon.halt2 on exit code 2 and watchdog must abort."""
+    run_ps_script(["-Stop"])
+    try:
+        ps_test = """
+        function Get-CimInstance { return $null }
+        function uv {
+            $global:LASTEXITCODE = 2
+        }
+        & .\\scripts\\run_daemon.ps1 -Backoff 1
+        """
+        res = run_ps_command(ps_test, timeout=15)
+        assert res.returncode == 0
+        assert "exit code 2" in res.stdout
+        assert HALT2_FILE.exists(), "run_daemon.ps1 did not create spark_daemon.halt2 on exit 2"
+
+        wd_res = run_ps_script([], timeout=15, script_path=WATCHDOG_SCRIPT)
+        assert wd_res.returncode == 2
+        assert "Halt sentinel" in wd_res.stdout
+    finally:
+        run_ps_script(["-Stop"])
+        HALT2_FILE.unlink(missing_ok=True)
+
+
+def test_debounce_evaluation_scenarios(tmp_path, monkeypatch):
+    """Direct unit test for src.main.should_send_startup_notify."""
+    from src.main import should_send_startup_notify
+
     db_path = str(tmp_path / "debounce_logic.db")
     dedup = MessageDeduplicator(db_path=db_path)
-
-    def evaluate_debounce(current_time: float) -> bool:
-        last_notify = dedup.meta_get("last_startup_notify_ts")
-        should_notify = True
-        if last_notify:
-            try:
-                if current_time - float(last_notify) < 900:
-                    should_notify = False
-            except ValueError:
-                pass
-        return should_notify
+    monkeypatch.setattr("src.utils.deduplication.deduplicator", dedup)
 
     t0 = 1000000.0
 
     # 1. First boot -> notification allowed
-    assert evaluate_debounce(t0) is True
+    assert should_send_startup_notify(t0, debounce_seconds=900.0) is True
     dedup.meta_set("last_startup_notify_ts", str(t0))
 
     # 2. Rapid restart after 60s (< 900s) -> notification suppressed
-    assert evaluate_debounce(t0 + 60) is False
+    assert should_send_startup_notify(t0 + 60, debounce_seconds=900.0) is False
 
     # 3. Restart at 899s (< 900s) -> notification suppressed
-    assert evaluate_debounce(t0 + 899) is False
+    assert should_send_startup_notify(t0 + 899, debounce_seconds=900.0) is False
 
     # 4. Restart at 900s (boundary) -> notification allowed
-    assert evaluate_debounce(t0 + 900) is True
+    assert should_send_startup_notify(t0 + 900, debounce_seconds=900.0) is True
 
     # 5. Restart at 901s (> 900s) -> notification allowed
-    assert evaluate_debounce(t0 + 901) is True
+    assert should_send_startup_notify(t0 + 901, debounce_seconds=900.0) is True
     dedup.meta_set("last_startup_notify_ts", str(t0 + 901))
 
     # 6. Corrupted timestamp recovery
     dedup.meta_set("last_startup_notify_ts", "corrupt_garbage_not_a_float")
-    assert evaluate_debounce(t0 + 950) is True
+    assert should_send_startup_notify(t0 + 950, debounce_seconds=900.0) is True

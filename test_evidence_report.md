@@ -1,4 +1,10 @@
-# Master Consolidated Test Evidence & Verification Report
+> [!WARNING]
+> **Historical Snapshot (Archived 2026-12-15)**: This report was generated during an earlier milestone (`2026-11-14`) and contains outdated or external claims corrected by the subsequent audit:
+> - **External `kl-sync` references**: `../kl-sync` is an independent extracted repository (see `adr/0007-chatlens-frontend-restoration-and-portal-isolation.md`) and is not verified or owned by this repo's CI gates.
+> - **Timetable T05 slot count**: `data/timetable_T05.toml` defines **48** weekly contact slots (not 38).
+> - **Pytest baseline**: `tests/test_gemini_integration.py` no longer exists in the repository; current Python tests span `tests/` and `chatlens-v2/backend/tests/`.
+
+# Master Consolidated Test Evidence & Verification Report (Archived Snapshot)
 **SPARK PA Daemon & ChatLens (`kind-faraday`) + KL Sync Academic Platform (`kl-sync`)**
 *Methodology Fusion: `@engineering-pipeline` v3.1.0 • `affaan-m/ECC` v2.2.3 • `multica-ai/andrej-karpathy-skills` • `DietrichGebert/ponytail` v5.3.2 Ultra*  
 *Timestamp: 2026-11-14T03:25:00Z • Execution Gate: Production Readiness & Forensic Audit Pass (Milestones M4–M7)*
@@ -174,8 +180,7 @@ The verification harness unifies four software engineering paradigms into a cohe
 - **Exit Code**: `0`
 - **Duration**: `315.38s (0:05:15)`
 - **Summary**: `901 passed, 2 skipped, 1 deselected, 2 warnings`
-- **Collection Status**: `903/904 tests collected (1 deselected)`
-- **Notes**: The 2 skipped tests (`tests/test_gemini_integration.py`) intentionally skip live external Gemini network calls during offline verification gates.
+- **Collection Status**: `Historical snapshot` *(Note: `tests/test_gemini_integration.py` has since been removed; current offline suites mock at adapter boundaries per `AGENTS.md`)*
 
 #### 2.2 Autonomous ERP Sync Agent (`tests/test_erp_sync.py`)
 - **Command**:
@@ -228,7 +233,7 @@ The verification harness unifies four software engineering paradigms into a cohe
 - **Duration**: `0.69s`
 - **Summary**: `16 passed in 0.69s`
 - **Key Verifications**:
-  - `data/timetable_T05.toml` parsed cleanly: 38 weekly slots (26 Skill, 10 Lecture, 2 Practical), 15 registered credits.
+  - `data/timetable_T05.toml` parsed cleanly: **48** weekly slots (36 Skill, 10 Lecture, 2 Practical), 15 registered credits *(corrected from earlier 38-slot note)*.
   - Extended Friday evening period slots (P10–P13) validated up to 19:40 IST.
   - Clock timezone conversion, UTC naive timestamp parsing, and midnight rollover validated.
 
@@ -611,7 +616,7 @@ During adversarial challenge testing by Challenger 1, an IEEE-754 floating-point
    - Next.js static HTML export directory confirmed present (`True`).
    - Prerendered HTML, assets, and route definitions generated for static web distribution.
 3. **`c:\Users\speed\Documents\antigravity\kind-faraday\data\timetable_T05.toml`**:
-   - Institutional timetable configuration verified for 2026-2027 Even Semester / T05 Cluster 4 (38 slots, 15 credits).
+   - Institutional timetable configuration verified for 2026-2027 Even Semester / T05 Cluster 4 (48 weekly contact slots, 15 credits).
 
 ---
 

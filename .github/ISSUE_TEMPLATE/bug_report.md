@@ -31,8 +31,8 @@ If applicable, add screenshots to help explain your problem.
 Please complete the following information:
 - **OS**: [e.g. Windows 11, macOS 14]
 - **Browser**: [e.g. Chrome, Safari] (If UI related)
-- **Python Version**: [e.g. 3.10]
-- **Node Version**: [e.g. 20.x]
+- **Python Version**: [e.g. 3.12]
+- **Node Version**: [e.g. 24.x]
 - **ChatLens Version**: [e.g. v2.0]
 
 ## 📝 Additional context

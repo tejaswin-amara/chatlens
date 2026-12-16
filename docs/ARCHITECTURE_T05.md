@@ -46,7 +46,7 @@ flowchart TD
         API["FastAPI Backend<br/>(Academic Ribbon, Stats, Bunk Sim)"]
         Hybrid["Hybrid RAG Retrieval<br/>(PostgreSQL tsvector + pgvector)"]
         RRF["Reciprocal Rank Fusion (k=60)<br/>& Context Expansion [M-2, M+2]"]
-        Celery["Celery Ingestion Worker<br/>(Batch text-embedding-004)"]
+        Celery["Celery Ingestion Worker<br/>(Batch gemini-embedding-001)"]
         WebUI["Next.js 16 Web Dashboard<br/>(Turbopack, Tailwind, Virtualized UI)"]
     end
 
@@ -85,38 +85,40 @@ The T05 timetable is codified in `data/timetable_T05.toml` and enforced via `src
 
 ### 2.1 Term Parameters & Boundaries
 - **Term Identifier**: `T05` (Trimester-5, Academic Year 2026–2027).
-- **Duration**: `04-Nov-2026` to `07-Feb-2027`.
+- **Term Dates**: `02-Nov-2026` to `07-Feb-2027` (`classwork_start`: `04-Nov-2026`).
 - **Last Instruction Day**: `28-Jan-2027` (authoritative institutional cutoff for attendance).
 - **Detention List Publication**: `29-Jan-2027`.
 - **Total Weekly Contact Hours**: 48 periods across Monday through Saturday.
 
 ### 2.2 Course Portfolio & LTPS Composition
-| Course Code | Name / Acronym | Credits | LTPS Structure | Faculty In-Charge | Room |
+| Course Code | Name / Acronym | Credits | LTPS Structure | Faculty In-Charge | Rooms (Timetable T05) |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| `24CS2105A` | **GENAI** (Generative AI) | 4.0 | 3-0-2-0 | Dr. V. Rajesh | M-102 / Lab-4 |
-| `24CS2104A` | **CNNP** (Computer Networks) | 4.0 | 3-0-2-0 | Dr. K. Swaminathan | C-304 / Lab-2 |
-| `24CS2103A` | **DLAC** (Deep Learning & Comp.) | 4.0 | 3-1-0-2 | Prof. M. Sridhar | R-201 / Lab-7 |
-| `24CS2102A` | **CIS** (Cloud Infrastructure) | 3.0 | 2-0-2-0 | Dr. P. Anitha | M-105 / Cloud Lab |
-| `24CS2101A` | **GLBC** (Global Business & Ethics) | 2.0 | 2-0-0-0 | Dr. N. Lakshmi | B-402 |
-| `24UC0010A` | **SDG** (Sustainable Dev. Goals) | 1.5 | 1-0-0-2 | Dr. B. Ramesh | Seminar Hall-1 |
-| `24PE0001A` | **KABADDI** (Physical Education) | 0.5 | 0-0-2-0 | Coach K. Suresh | Sports Complex |
+| `25CS2207E` | **GENAI** (Generative AI and AI Platform Engineering) | 4 | 2-0-0-8 | LakshmiPrasanna Yeluri | H-005 / HC-15C |
+| `25CS2208E` | **CNNP** (Computer Networks and Network Programming) | 3 | 2-0-0-4 | Dasari Alekhya | H006 / H107B / HC-15D |
+| `25CS3112E` | **DLAC** (Deep Learning with Accelerated Computing) | 4 | 2-0-0-8 | Anitha Chekuri | H-005 / H107A / H005C / HC-15C |
+| `25CS2206E` | **CIS** (Cloud Infrastructure and Services) | 4 | 2-0-2-4 | Divya Priya Degala | H006 / HC-15D / H-107 / H-005 |
+| `25UC0037` | **GLBC** (Global Logic Building Contest Practicum) | 0 | 0-0-0-10 | Anitha Chekuri | HC-15C / HC-15D / H-005 |
+| `25UC0032E` | **SDG** (Insights to Sustainable Development Goals) | 0 | 1-0-0-0 | Sama Mineesha | H-005 |
+| `25SP2108E` | **KABADDI** (Kabaddi) | 0 | 0-0-0-2 | Ediga Raja Gopal | HC-15C |
 
 ### 2.3 Extended Period Schedule & Period 6 Invariant
-SPARK maps 11 discrete daily time periods:
+SPARK maps 12 instructional periods (`P1`–`P5`, `P7`–`P13`) with `P6` reserved for lunch:
 - **P1**: `08:10 – 09:00`
-- **P2**: `09:05 – 09:55`
+- **P2**: `09:00 – 09:50`
 - **P3**: `10:00 – 10:50`
-- **P4**: `10:55 – 11:45`
+- **P4**: `10:50 – 11:40`
 - **P5**: `11:50 – 12:40`
-- **P6**: `12:45 – 13:45` ➔ **STRICT CAMPUS LUNCH BREAK INVARIANT**
-- **P7**: `13:50 – 14:40`
-- **P8**: `14:45 – 15:35`
-- **P9**: `15:40 – 16:30`
-- **P10**: `16:35 – 17:15`
-- **P11**: `17:20 – 18:00`
+- **P6**: `12:40 – 13:20` ➔ **STRICT CAMPUS LUNCH BREAK INVARIANT**
+- **P7**: `13:20 – 14:10`
+- **P8**: `14:20 – 15:10`
+- **P9**: `15:10 – 16:00`
+- **P10**: `16:10 – 17:00`
+- **P11**: `17:00 – 17:50`
+- **P12**: `18:00 – 18:50`
+- **P13**: `18:50 – 19:40`
 
 > [!IMPORTANT]
-> **Period 6 Non-Assignable Invariant**: Period 6 (`12:45–13:45`) is strictly reserved for the university lunch interval. No timetable slots, makeup lectures, or room overrides can ever be assigned to Period 6. The timetable parser rejects any announcement claiming a Period 6 classwork slot.
+> **Period 6 Non-Assignable Invariant**: Period 6 (`12:40–13:20`) is strictly reserved for the university lunch interval. No timetable slots, makeup lectures, or room overrides can ever be assigned to Period 6. The timetable parser rejects any announcement claiming a Period 6 classwork slot.
 
 ---
 
@@ -174,7 +176,7 @@ Emitted by `src.erp.sync` when attendance changes are detected:
   "deltas_count": 1,
   "deltas": [
     {
-      "course_code": "24CS2105A",
+      "course_code": "25CS2207E",
       "course_name": "GENAI",
       "component": "Practical",
       "conducted_hours": 18,
@@ -193,7 +195,7 @@ Emitted when new internal assessment grades or scores are published:
 {
   "timestamp": "2026-11-14T20:15:00.000000+05:30",
   "term": "T05",
-  "course_code": "24CS2104A",
+  "course_code": "25CS2208E",
   "course_name": "CNNP",
   "deltas_count": 1,
   "deltas": [
@@ -213,11 +215,11 @@ Emitted when an authorized Telegram notice changes a lecture room:
 {
   "timestamp": "2026-11-14T08:15:00.000000+05:30",
   "target_date": "2026-11-14",
-  "course_code": "24CS2103A",
+  "course_code": "25CS3112E",
   "course_name": "DLAC",
   "period": 3,
-  "original_room": "R-201",
-  "override_room": "M-102",
+  "original_room": "H-005",
+  "override_room": "HC-15C",
   "source": "[Chat: ECE_Dept, 14 Nov 08:10]"
 }
 ```
@@ -230,7 +232,7 @@ ChatLens v2 implements a hybrid dense-sparse search architecture combining lexic
 
 ### 5.1 Reciprocal Rank Fusion ($RRF$)
 Candidate messages are retrieved concurrently from PostgreSQL:
-1. **Dense Retrieval**: `pgvector` Cosine Distance over 768-dimensional `text-embedding-004` embeddings.
+1. **Dense Retrieval**: `pgvector` Cosine Distance over 768-dimensional `gemini-embedding-001` embeddings (`output_dimensionality=768`).
 2. **Sparse Retrieval**: PostgreSQL `tsvector` / `plainto_tsquery` English full-text search with `ts_rank_cd`.
 
 Candidates are merged using the RRF algorithm ($k=60$):

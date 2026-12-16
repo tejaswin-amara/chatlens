@@ -112,7 +112,7 @@ def test_pairwise_daemon_sqlite_wal_to_backend_status_bridge(
     """Pairwise 5: Daemon concurrent WAL transactions safely queried by backend status bridge."""
     conn = sqlite3.connect(str(isolated_spark_db))
     for i in range(10):
-        conn.execute(f"INSERT OR REPLACE INTO seen VALUES ('msg_key_{i}', {1000.0 + i});")
+        conn.execute("INSERT OR REPLACE INTO seen VALUES (?, ?);", (f"msg_key_{i}", 1000.0 + i))
         event_json = f'{{"id": {i}}}'
         conn.execute(
             "INSERT INTO pending (ts, status, event_json) VALUES (?, ?, ?);",

@@ -1,6 +1,13 @@
 {$DOMAIN:localhost} {
 	encode gzip zstd
 
+	header {
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+
 	# API & WebSocket routing to backend
 	handle /api* {
 		reverse_proxy chatlens-backend:8000

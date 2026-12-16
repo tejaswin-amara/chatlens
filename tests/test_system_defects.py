@@ -422,7 +422,7 @@ async def test_run_daemon_graceful_keyboard_interrupt(mock_valid_settings: Any) 
 def test_main_graceful_keyboard_interrupt() -> None:
     """Verify main() catches KeyboardInterrupt and exits cleanly with return code 0."""
     with (
-        patch("src.main.run_daemon"),
+        patch("src.main.run_daemon", new=MagicMock(return_value=MagicMock())),
         patch("asyncio.run", side_effect=KeyboardInterrupt("Ctrl+C")),
         patch("sys.exit") as mock_exit,
     ):

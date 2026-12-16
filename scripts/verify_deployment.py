@@ -22,6 +22,7 @@ Exit code: 0 on success, 1 on failure.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
@@ -29,6 +30,11 @@ import sys
 from pathlib import Path
 
 import httpx
+
+try:
+    import yaml  # type: ignore[import-untyped]
+except ImportError:
+    yaml = None
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,7 +62,7 @@ EXPECTED_VOLUMES = {
 
 # Mandatory production environment variables
 MANDATORY_ENV_VARS = {
-    "DOMAIN_NAME",
+    "DOMAIN",
     "ACME_EMAIL",
     "POSTGRES_USER",
     "POSTGRES_PASSWORD",
@@ -81,6 +87,10 @@ MANDATORY_ENV_VARS = {
     "GOOGLE_CREDENTIALS_BASE64",
     "GOOGLE_CALENDAR_ID",
     "GOOGLE_SHEET_ID",
+    "ENVIRONMENT",
+    "REQUIRE_AUTH",
+    "CHATLENS_ALLOWED_EMAILS",
+    "FIREBASE_ADMIN_CREDENTIALS_FILE",
 }
 
 SECRET_VARS_TO_CHECK_MASKING = {
@@ -114,13 +124,14 @@ def check_compose_file() -> list[str]:
         return errors
 
     content = compose_path.read_text(encoding="utf-8")
+    compose_data: dict | None = None
 
     # 1. Run docker compose config if docker is available
     docker_bin = shutil.which("docker")
     if docker_bin:
         try:
             res = subprocess.run(
-                [docker_bin, "compose", "-f", str(compose_path), "config"],
+                [docker_bin, "compose", "-f", str(compose_path), "config", "--format", "json"],
                 capture_output=True,
                 text=True,
                 cwd=PROJECT_ROOT,
@@ -130,50 +141,107 @@ def check_compose_file() -> list[str]:
                 err_msg = res.stderr.strip() or f"exit code {res.returncode}"
                 errors.append(f"docker compose config failed: {err_msg}")
             else:
+                compose_data = json.loads(res.stdout)
                 log_pass("docker compose config parsed with 0 errors")
         except Exception as e:
             log_info(f"Skipping live docker compose config execution: {e}")
     else:
         log_info("Docker CLI not found in PATH; skipping docker compose config execution")
 
-    # 2. Verify all expected services are declared
+    if compose_data is None:
+        if yaml is not None:
+            try:
+                loaded = yaml.safe_load(content)
+                if isinstance(loaded, dict):
+                    compose_data = loaded
+            except Exception as e:
+                errors.append(f"Failed to parse compose.yaml as YAML: {e}")
+                return errors
+        else:
+            errors.append("PyYAML or Docker CLI is required to parse compose.yaml")
+            return errors
+
+    services = compose_data.get("services") or {}
+    volumes = compose_data.get("volumes") or {}
+    networks = compose_data.get("networks") or {}
+
+    # 2. Verify all expected services are declared as top-level service definitions
     for svc in EXPECTED_SERVICES:
-        if f"{svc}:" not in content and f'"{svc}":' not in content:
+        if svc not in services:
             errors.append(f"Required service '{svc}' not declared in compose.yaml")
         else:
             log_pass(f"Service '{svc}' declared")
 
     # 3. Verify all expected volumes are declared
     for vol in EXPECTED_VOLUMES:
-        if f"{vol}:" not in content and f'"{vol}":' not in content:
+        if vol not in volumes:
             errors.append(f"Required volume '{vol}' not declared in compose.yaml")
         else:
             log_pass(f"Volume '{vol}' declared")
 
     # 4. Verify network declaration
-    if "chatlens-net:" not in content and '"chatlens-net":' not in content:
+    if "chatlens-net" not in networks:
         errors.append("Required network 'chatlens-net' not declared in compose.yaml")
     else:
         log_pass("Network 'chatlens-net' declared")
 
-    # 5. Verify healthchecks
-    for svc in ["postgres", "redis", "chatlens-daemon", "chatlens-backend", "chatlens-frontend"]:
-        if svc in content and "healthcheck:" not in content:
+    # 5. Verify per-service healthchecks
+    healthcheck_services = [
+        "chatlens-proxy",
+        "chatlens-frontend",
+        "chatlens-backend",
+        "chatlens-celery",
+        "chatlens-daemon",
+        "postgres",
+        "redis",
+    ]
+    for svc in healthcheck_services:
+        if svc in services and not (services[svc] or {}).get("healthcheck"):
             errors.append(f"Healthcheck block missing for service '{svc}'")
     log_pass("Container healthcheck probe contracts verified")
 
-    # 6. Verify logging configuration
-    if "50m" not in content or "3" not in content or "json-file" not in content:
-        errors.append("Default log rotation policy (json-file, max-size: 50m, max-file: 3) missing")
+    # 6. Verify per-service logging configuration
+    unlogged_or_bad: list[str] = []
+    for svc_name, svc_cfg in services.items():
+        if not isinstance(svc_cfg, dict):
+            continue
+        log_cfg = svc_cfg.get("logging") or {}
+        opts = log_cfg.get("options") or {}
+        if (
+            log_cfg.get("driver") != "json-file"
+            or opts.get("max-size") != "50m"
+            or str(opts.get("max-file")) != "3"
+        ):
+            unlogged_or_bad.append(svc_name)
+    if unlogged_or_bad:
+        errors.append(
+            "Default log rotation policy (json-file, max-size: 50m, max-file: 3) missing on: "
+            + ", ".join(sorted(unlogged_or_bad))
+        )
     else:
-        log_pass("Log rotation policy (max-size: 50m, max-file: 3) verified")
+        log_pass("Log rotation policy (max-size: 50m, max-file: 3) verified for all services")
 
-    # 7. Verify restart policies
-    if "restart: unless-stopped" not in content:
-        errors.append("Expected 'restart: unless-stopped' policy in compose.yaml")
-    if 'restart: "no"' not in content and "restart: 'no'" not in content:
-        errors.append("Expected 'restart: \"no\"' policy for chatlens-migration init container")
+    # 7. Verify per-service restart policies
+    for svc_name, svc_cfg in services.items():
+        if not isinstance(svc_cfg, dict):
+            continue
+        restart_val = svc_cfg.get("restart")
+        if svc_name == "chatlens-migration":
+            if str(restart_val) != "no":
+                errors.append(
+                    "Expected 'restart: \"no\"' policy for chatlens-migration init container"
+                )
+        elif restart_val != "unless-stopped":
+            errors.append(f"Expected 'restart: unless-stopped' policy on service '{svc_name}'")
     log_pass("Container restart policies verified")
+
+    # 8. Verify Firebase secret host path is not an accidentally created directory
+    fb_secret_path = PROJECT_ROOT / "secrets" / "firebase-admin.json"
+    if fb_secret_path.exists() and fb_secret_path.is_dir():
+        errors.append(
+            f"{fb_secret_path} is a directory instead of a JSON file; "
+            "remove it and place the credentials file there."
+        )
 
     return errors
 
@@ -287,7 +355,9 @@ def check_live_endpoints(base_url: str) -> list[str]:
     errors: list[str] = []
     base_url = base_url.rstrip("/")
 
-    client = httpx.Client(timeout=10.0, headers={"User-Agent": "ChatLens-Verifier/2.0"})
+    client = httpx.Client(
+        timeout=10.0, trust_env=False, headers={"User-Agent": "ChatLens-Verifier/2.0"}
+    )
 
     # 1. GET /api/healthz
     healthz_url = f"{base_url}/api/healthz"
@@ -376,11 +446,18 @@ def main() -> int:
     support_errors = check_supporting_configs()
     all_errors.extend(support_errors)
 
+    check_groups = [
+        ("compose.yaml", compose_errors),
+        (env_file.name, env_errors),
+        ("supporting configs", support_errors),
+    ]
+
     # 4. Live endpoint checks (only if not --offline / --check-config)
     if not args.offline:
         log_info(f"Validating live stack endpoints at {args.url}...")
         live_errors = check_live_endpoints(args.url)
         all_errors.extend(live_errors)
+        check_groups.append(("live endpoints", live_errors))
     else:
         log_info("Offline / check-config mode enabled; skipping live HTTP endpoint queries.")
 
@@ -390,7 +467,11 @@ def main() -> int:
             print(f"  - {err}")
         return 1
 
-    print("\n\033[32m[PASS] All 12/12 deployment verification check groups passed cleanly!\033[0m")
+    total_groups = len(check_groups)
+    print(
+        f"\n\033[32m[PASS] All {total_groups}/{total_groups} "
+        "deployment verification check groups passed cleanly!\033[0m"
+    )
     return 0
 
 

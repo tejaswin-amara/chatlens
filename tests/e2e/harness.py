@@ -15,16 +15,13 @@ import os
 import re
 import sqlite3
 import sys
-import threading
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import create_engine
-from sqlalchemy.orm import Session
-from sqlalchemy.pool import StaticPool
+
+from tests.helpers import AsyncSessionMock, create_in_memory_backend_overrides
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 BACKEND_DIR = PROJECT_ROOT / "chatlens-v2" / "backend"
@@ -43,30 +40,7 @@ try:
 except ImportError as e:
     raise RuntimeError(f"Failed to import backend modules: {e}") from e
 
-_ = celery_worker
-
-
-class AsyncSessionMock:
-    """Async wrapper around a synchronous SQLAlchemy Session for offline testing."""
-
-    def __init__(self, sync_session: Session) -> None:
-        self._s = sync_session
-        self.bind = sync_session.bind
-
-    async def execute(self, stmt: Any) -> Any:
-        return self._s.execute(stmt)
-
-    async def scalar(self, stmt: Any) -> Any:
-        return self._s.scalar(stmt)
-
-    async def commit(self) -> None:
-        self._s.commit()
-
-    async def rollback(self) -> None:
-        self._s.rollback()
-
-    async def close(self) -> None:
-        pass
+_ = (AsyncSessionMock, celery_worker)
 
 
 class CaseInsensitiveHeaderDict(dict):
@@ -445,32 +419,9 @@ class E2EClient:
 
 def setup_in_memory_backend_db():
     """Sets up an isolated in-memory SQLite backend database with StaticPool."""
-    engine = create_engine(
-        "sqlite:///:memory:",
-        connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+    engine, override_get_db, override_async_session_local = create_in_memory_backend_overrides(
+        Base.metadata
     )
-    Base.metadata.create_all(engine)
-
-    db_lock = threading.Lock()
-
-    def override_get_db():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
-
-    @asynccontextmanager
-    async def override_async_session_local():
-        with db_lock:
-            session = Session(engine)
-            try:
-                yield AsyncSessionMock(session)
-            finally:
-                session.close()
-
     main.app.dependency_overrides[get_db] = override_get_db
     return engine, override_get_db, override_async_session_local
 

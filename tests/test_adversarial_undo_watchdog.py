@@ -12,7 +12,7 @@ Empirically challenges:
    - run_daemon.ps1 -HealthCheck with missing DB -> exit code 1.
    - run_daemon.ps1 -HealthCheck with corrupted DB -> exit code 1.
    - run_daemon.ps1 -HealthCheck with empty meta / missing heartbeat -> exit code 1.
-   - run_daemon.ps1 -HealthCheck with stale heartbeat (> 1800s) -> exit code 1.
+   - run_daemon.ps1 -HealthCheck with stale heartbeat (> 180s) -> exit code 1.
    - scripts/watchdog.ps1 autonomous resurrection when daemon is stopped.
 """
 
@@ -32,6 +32,11 @@ import pytest
 
 from src.ingestion.handlers import handle_undo_command
 from src.utils.deduplication import MessageDeduplicator
+from tests.helpers import (
+    preserve_daemon_lifecycle_fixture,
+    run_ps_script,
+    wait_for_daemon_running,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUN_DAEMON_SCRIPT = REPO_ROOT / "scripts" / "run_daemon.ps1"
@@ -41,46 +46,7 @@ WATCHDOG_SCRIPT = REPO_ROOT / "scripts" / "watchdog.ps1"
 @pytest.fixture(scope="module", autouse=True)
 def preserve_daemon_lifecycle():
     """Ensure the production daemon is safely preserved and restored after tests finish."""
-    if sys.platform != "win32":
-        yield
-        return
-    status_cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUN_DAEMON_SCRIPT),
-        "-Status",
-    ]
-    status_proc = subprocess.run(  # noqa: S603
-        status_cmd,
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
-    was_running = "RUNNING" in status_proc.stdout
-    yield
-    if was_running:
-        bg_cmd = [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(RUN_DAEMON_SCRIPT),
-            "-Background",
-        ]
-        subprocess.run(  # noqa: S603
-            bg_cmd,
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
+    yield from preserve_daemon_lifecycle_fixture()
 
 
 # ==============================================================================
@@ -408,24 +374,13 @@ async def test_adversarial_undo_mixed_multi_write_lifo_stack(tmp_path):
 @contextlib.contextmanager
 def active_daemon_context():
     """Ensure at least one daemon process is running for healthcheck checks."""
-    status_cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUN_DAEMON_SCRIPT),
-        "-Status",
-    ]
-    res = subprocess.run(  # noqa: S603
-        status_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10
-    )
+    res = run_ps_script(["-Status"], timeout=10)
     if res.returncode == 0 and "Daemon Process : RUNNING" in res.stdout:
         yield
         return
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(30)", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(30)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -436,31 +391,7 @@ def active_daemon_context():
         proc.wait()
 
 
-def wait_for_daemon_running(proc: subprocess.Popen | None = None, timeout: float = 8.0) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if proc is not None and proc.poll() is not None:
-            pass
-        cmd = [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(RUN_DAEMON_SCRIPT),
-            "-Status",
-        ]
-        res = subprocess.run(  # noqa: S603
-            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=10
-        )
-        if res.returncode == 0 and "Daemon Process : RUNNING" in res.stdout:
-            if proc is None or str(proc.pid) in res.stdout:
-                return
-        time.sleep(0.1)
-    if proc is not None:
-        raise TimeoutError(f"Process {proc.pid} did not become visible within {timeout}s.")
-
-
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_healthcheck_rejection_when_daemon_stopped():
     """HealthCheck must cleanly reject with code 1 when daemon process is not running."""
@@ -492,6 +423,7 @@ def test_adversarial_healthcheck_rejection_when_daemon_stopped():
     assert "Health check failed" in res.stdout
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_healthcheck_rejection_missing_db(tmp_path):
     """HealthCheck must cleanly reject with code 1 when SQLite DB is missing."""
@@ -515,6 +447,7 @@ def test_adversarial_healthcheck_rejection_missing_db(tmp_path):
         assert "does not exist" in res.stdout
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_healthcheck_rejection_corrupt_db(tmp_path):
     """HealthCheck must cleanly reject with code 1 when SQLite DB has corrupt header."""
@@ -540,9 +473,10 @@ def test_adversarial_healthcheck_rejection_corrupt_db(tmp_path):
         assert "integrity check failed" in res.stdout.lower() or "error" in res.stdout.lower()
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_healthcheck_rejection_stale_heartbeat(tmp_path):
-    """HealthCheck must cleanly reject with code 1 when heartbeat is > 1800s old."""
+    """HealthCheck must cleanly reject with code 1 when heartbeat is > 180s old."""
     stale_db = tmp_path / "stale_hb.db"
     stale_ts = str(time.time() - 3600)  # 1 hour ago
     conn = sqlite3.connect(stale_db)
@@ -571,6 +505,7 @@ def test_adversarial_healthcheck_rejection_stale_heartbeat(tmp_path):
         assert "STALE" in res.stdout
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_healthcheck_rejection_missing_heartbeat_in_meta(tmp_path):
     """HealthCheck must cleanly reject with code 1 when meta has no heartbeat keys."""
@@ -601,6 +536,7 @@ def test_adversarial_healthcheck_rejection_missing_heartbeat_in_meta(tmp_path):
         assert "MISSING" in res.stdout
 
 
+@pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_watchdog_resurrection_cycle():
     """Empirically challenge scripts/watchdog.ps1:

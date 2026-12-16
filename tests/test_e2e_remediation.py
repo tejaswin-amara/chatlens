@@ -603,26 +603,19 @@ async def test_tier3_standalone_menu_to_deadlines_callback(
 
 def test_tier3_debounce_with_corrupted_meta_timestamp(isolate_test_environment):
     """Pairwise 6: Corrupt string in SQLite meta table recovers gracefully without crashing."""
+    from src.main import should_send_startup_notify
+
     dedup = isolate_test_environment
     now_ts = 1753000000.0
 
     # Store invalid non-numeric string
     dedup.meta_set("last_startup_notify_ts", "corrupt_garbage_value")
 
-    # Debounce evaluation logic
-    last_notify = dedup.meta_get("last_startup_notify_ts")
-    should_notify = True
-    if last_notify:
-        try:
-            if now_ts - float(last_notify) < 900:
-                should_notify = False
-        except ValueError:
-            pass  # Recovers and proceeds to notify
-
-    assert should_notify is True
+    assert should_send_startup_notify(now_ts) is True
     # Reset valid timestamp
     dedup.meta_set("last_startup_notify_ts", str(now_ts))
     assert dedup.meta_get("last_startup_notify_ts") == str(now_ts)
+    assert should_send_startup_notify(now_ts + 60.0) is False
 
 
 # ==============================================================================
