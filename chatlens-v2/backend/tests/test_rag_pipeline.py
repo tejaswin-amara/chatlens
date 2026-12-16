@@ -1,9 +1,9 @@
 """Unit tests for Phase 3 RAG & Embedding Scale:
-- Batch Gemini text-embedding-004 generation
+- Batch Gemini gemini-embedding-001 generation (768 dims)
 - Full conversation indexing in save_messages (no [:200] truncation)
 - backfill_embeddings_task Celery task
 - Reciprocal Rank Fusion (RRF)
-- Context window expansion ([M - 2, M + 2])
+- Context window expansion ([M - 2, M + 2]) partitioned by chat
 - Hybrid retrieval with semantic + lexical search
 """
 
@@ -29,6 +29,7 @@ from celery_worker import (  # noqa: E402
     generate_embeddings_batch as worker_batch,
 )
 from core.ai import (  # noqa: E402
+    escape_like,
     expand_context_window,
     hybrid_retrieve_messages,
     reciprocal_rank_fusion,
@@ -126,7 +127,7 @@ def test_expand_context_window(sqlite_session_factory):
 
 
 def test_embeddings_batch_size_and_model():
-    """Verify generate_embeddings_batch chunks requests up to 100 texts with text-embedding-004."""
+    """Verify generate_embeddings_batch chunks up to 100 texts with gemini-embedding-001."""
     mock_client = MagicMock()
 
     class MockEmbedding:
@@ -141,8 +142,13 @@ def test_embeddings_batch_size_and_model():
     texts = [f"Sample message text {i}" for i in range(150)]
 
     def side_effect(model, contents, config=None):
-        assert model == "text-embedding-004"
-        assert config == {"task_type": "RETRIEVAL_DOCUMENT"}
+        assert model == "gemini-embedding-001"
+        if isinstance(config, dict):
+            assert config.get("task_type") == "RETRIEVAL_DOCUMENT"
+            assert config.get("output_dimensionality") == 768
+        else:
+            assert config.task_type == "RETRIEVAL_DOCUMENT"
+            assert config.output_dimensionality == 768
         return MockResponse(len(contents), 0.1)
 
     mock_client.models.embed_content.side_effect = side_effect
@@ -151,6 +157,44 @@ def test_embeddings_batch_size_and_model():
     assert len(res) == 150
     assert mock_client.models.embed_content.call_count == 2
     assert all(r is not None and len(r) == 768 for r in res)
+
+
+def test_expand_context_window_interleaved_chats(sqlite_session_factory):
+    """Verify expand_context_window partitions neighbors per chat_name without cross-chat bleed."""
+    with sqlite_session_factory() as session:
+        rows = [
+            (1, "ChatA", "2026-11-14T10:01:00"),
+            (2, "ChatB", "2026-11-14T10:02:00"),
+            (3, "ChatA", "2026-11-14T10:03:00"),
+            (4, "ChatB", "2026-11-14T10:04:00"),
+            (5, "ChatA", "2026-11-14T10:05:00"),
+        ]
+        for mid, cname, ts in rows:
+            session.add(
+                Message(
+                    id=mid,
+                    platform="telegram",
+                    chat_name=cname,
+                    sender="User",
+                    timestamp=ts,
+                    text=f"{cname} msg {mid}",
+                    content_hash=f"interleaved_{mid}",
+                )
+            )
+        session.commit()
+
+        import asyncio
+
+        res = asyncio.run(
+            expand_context_window(session, hit_ids=[3], chat_name=None, window_size=1)
+        )
+        assert [m.id for m in res] == [1, 3, 5]
+        assert all(m.chat_name == "ChatA" for m in res)
+
+
+def test_escape_like_special_chars():
+    """Verify escape_like escapes backslashes, percent signs, and underscores."""
+    assert escape_like("100%_done\\now") == "100\\%\\_done\\\\now"
 
 
 def test_embeddings_batch_fallback_on_error():

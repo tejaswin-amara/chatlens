@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import hashlib
 import json
 import logging
@@ -30,10 +31,38 @@ try:
 except ImportError:
     genai = None  # type: ignore
 
-from database import AsyncSessionLocal
-from models import Message
+try:
+    from . import config
+    from .database import AsyncSessionLocal
+    from .models import Message
+except ImportError:
+    from database import AsyncSessionLocal  # type: ignore[no-redef]
+    from models import Message  # type: ignore[no-redef]
+
+    import config  # type: ignore[no-redef]
 
 logger = logging.getLogger(__name__)
+
+_DOMAIN_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("REDIS_CELERY", ("redis", "celery", "broker", "kombu")),
+    ("DATABASE", ("database", "postgres", "sqlite", "sql", "asyncpg")),
+    ("GEMINI_API", ("gemini", "genai", "quota", "429", "resource")),
+    ("TELEGRAM", ("telegram",)),
+    ("TIMETABLE", ("timetable",)),
+    ("AUTH", ("auth", "token", "firebase", "permission")),
+)
+
+
+def _sanitize_error(exc: Exception, fallback: str = "Internal diagnostic error") -> str:
+    """Redact credentials/DSN details from exception text while preserving safe summary."""
+    raw = str(exc)
+    if "connection refused" in raw.lower():
+        return "Connection refused"
+    cleaned = config.redact_pii(raw).strip()
+    if "://" in cleaned:
+        return fallback
+    return cleaned[:200] if cleaned else fallback
+
 
 SUPPORTED_REMEDIATIONS = {
     "REQUEUE_STALLED_PENDING",
@@ -121,32 +150,15 @@ class DiagnosticLogBuffer(logging.Handler):
 
             msg_lower = msg.lower()
             combined = f"{log_name} {exc_type} {msg}".lower()
-            if any(k in msg_lower for k in ("redis", "celery", "broker", "kombu")):
-                domain = "REDIS_CELERY"
-            elif any(k in msg_lower for k in ("database", "postgres", "sqlite", "sql", "asyncpg")):
-                domain = "DATABASE"
-            elif any(k in msg_lower for k in ("gemini", "genai", "quota", "429", "resource")):
-                domain = "GEMINI_API"
-            elif "telegram" in msg_lower:
-                domain = "TELEGRAM"
-            elif "timetable" in msg_lower:
-                domain = "TIMETABLE"
-            elif any(k in msg_lower for k in ("auth", "token", "firebase", "permission")):
-                domain = "AUTH"
-            elif any(k in combined for k in ("redis", "celery", "broker", "kombu")):
-                domain = "REDIS_CELERY"
-            elif any(k in combined for k in ("database", "postgres", "sqlite", "sql", "asyncpg")):
-                domain = "DATABASE"
-            elif any(k in combined for k in ("gemini", "genai", "quota", "429", "resource")):
-                domain = "GEMINI_API"
-            elif "telegram" in combined:
-                domain = "TELEGRAM"
-            elif "timetable" in combined:
-                domain = "TIMETABLE"
-            elif any(k in combined for k in ("auth", "token", "firebase", "permission")):
-                domain = "AUTH"
-            else:
-                domain = "GENERAL"
+            domain = "GENERAL"
+            for target in (msg_lower, combined):
+                matched = next(
+                    (d_name for d_name, kws in _DOMAIN_KEYWORDS if any(k in target for k in kws)),
+                    None,
+                )
+                if matched is not None:
+                    domain = matched
+                    break
 
             if sig not in grouped:
                 grouped[sig] = {
@@ -172,16 +184,7 @@ diagnostic_buffer = DiagnosticLogBuffer()
 # --- Synchronous SQLite Helpers (Executed via asyncio.to_thread) ---
 
 
-def _resolve_spark_db_path_sync() -> str:
-    db_path = os.getenv("SPARK_DB", "spark.db")
-    if not os.path.isabs(db_path):
-        candidate = os.path.join(os.getcwd(), db_path)
-        if not os.path.exists(candidate):
-            candidate = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.dirname(__file__))), db_path
-            )
-        db_path = candidate
-    return db_path
+_resolve_spark_db_path_sync = config.resolve_spark_db_path
 
 
 def _check_spark_daemon_sync(db_path: str) -> dict[str, Any]:
@@ -194,7 +197,7 @@ def _check_spark_daemon_sync(db_path: str) -> dict[str, Any]:
             "seen_messages": 0,
         }
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = config.spark_connect(db_path, readonly=True)
         cur = conn.cursor()
 
         integrity = False
@@ -251,10 +254,11 @@ def _check_spark_daemon_sync(db_path: str) -> dict[str, Any]:
             "seen_messages": seen_count,
         }
     except Exception as exc:
+        logger.warning("SPARK daemon SQLite probe failed: %s", exc)
         return {
             "status": "error",
             "path": db_path,
-            "error": str(exc),
+            "error": _sanitize_error(exc, "SPARK SQLite probe failed"),
         }
 
 
@@ -276,7 +280,7 @@ def _check_sqlite_consistency_sync(
 
     today_str = today.isoformat()
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = config.spark_connect(db_path, readonly=True)
         cur = conn.cursor()
 
         # 1. Stalled CLAIMED pending records (> 300s)
@@ -373,7 +377,7 @@ def _remediate_sqlite_sync(action: str, db_path: str, today: date, dry_run: bool
             "details": "SPARK database not found",
         }
 
-    conn = sqlite3.connect(db_path)
+    conn = config.spark_connect(db_path, readonly=False)
     now = time.time()
 
     if action == "REQUEUE_STALLED_PENDING":
@@ -528,12 +532,7 @@ class DiagnosticsService:
         pass
 
     def _today(self) -> date:
-        try:
-            from src.utils import clock
-
-            return clock.today_ist()
-        except Exception:
-            return datetime.now(UTC).date()
+        return config.today_ist()
 
     # --- Subsystem Health Checks ---
 
@@ -570,16 +569,18 @@ class DiagnosticsService:
                 **pool_metrics,
             }
         except Exception as exc:
+            logger.warning("Database health probe failed: %s", exc)
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return {
                 "status": "unavailable",
                 "latency_ms": round(latency_ms, 2),
-                "error": str(exc),
+                "error": _sanitize_error(exc, "Database unreachable"),
             }
 
     def check_redis(self) -> dict[str, Any]:
         """Check Redis broker availability, roundtrip latency, and celery queue depth."""
         t0 = time.perf_counter()
+        client = None
         try:
             import redis
 
@@ -602,18 +603,26 @@ class DiagnosticsService:
                 "queue_depth": queue_depth,
             }
         except Exception as exc:
+            logger.warning("Redis health probe failed: %s", exc)
             latency_ms = (time.perf_counter() - t0) * 1000.0
             return {
                 "status": "unavailable",
                 "latency_ms": round(latency_ms, 2),
                 "queue_depth": 0,
-                "error": str(exc),
+                "error": _sanitize_error(exc, "Redis unreachable"),
             }
+        finally:
+            if client is not None:
+                with contextlib.suppress(Exception):
+                    client.close()
 
     def check_celery(self, redis_healthy: bool) -> dict[str, Any]:
         """Check Celery worker fleet status and active worker count."""
         try:
-            import celery_worker
+            try:
+                from . import celery_worker
+            except ImportError:
+                import celery_worker  # type: ignore[no-redef]
 
             celery_app = getattr(celery_worker, "celery_app", None)
             dummy_cls = getattr(celery_worker, "DummyCelery", None)
@@ -634,7 +643,12 @@ class DiagnosticsService:
                 "active_workers": 0,
             }
         except Exception as exc:
-            return {"status": "unavailable", "active_workers": 0, "error": str(exc)}
+            logger.warning("Celery health probe failed: %s", exc)
+            return {
+                "status": "unavailable",
+                "active_workers": 0,
+                "error": _sanitize_error(exc, "Celery inspection failed"),
+            }
 
     async def check_spark_daemon(self) -> dict[str, Any]:
         """Check SPARK PA SQLite database health, WAL mode, and daemon heartbeat freshness."""
@@ -676,9 +690,9 @@ class DiagnosticsService:
     async def check_subsystems(self, db: AsyncSession | None = None) -> dict[str, Any]:
         """Aggregate health checks across all five core subsystems."""
         db_res = await self.check_database(db=db)
-        redis_res = self.check_redis()
+        redis_res = await asyncio.to_thread(self.check_redis)
         redis_healthy = redis_res.get("status") == "healthy"
-        celery_res = self.check_celery(redis_healthy=redis_healthy)
+        celery_res = await asyncio.to_thread(self.check_celery, redis_healthy)
         spark_res = await self.check_spark_daemon()
         gemini_res = self.check_gemini_api()
 
@@ -938,8 +952,8 @@ class DiagnosticsService:
                 "fallback": True,
             }
 
-        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        context_json = json.dumps(context_data, default=str, indent=2)
+        model_name = os.getenv("GEMINI_MODEL") or "gemini-3.5-flash-lite"
+        context_json = config.redact_pii(json.dumps(context_data, default=str, indent=2))
 
         prompt = (
             "You are the ChatLens AI Problem-Solving Agent. "
@@ -957,8 +971,9 @@ class DiagnosticsService:
         )
 
         try:
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(
+            client = config.get_genai_client(api_key, genai_mod=genai)
+            response = await asyncio.to_thread(
+                client.models.generate_content,
                 model=model_name,
                 contents=prompt,
             )
@@ -982,9 +997,10 @@ class DiagnosticsService:
                 "fallback": False,
             }
         except Exception as exc:
+            logger.warning("AI diagnosis synthesis failed: %s", exc)
             return {
                 "executive_summary": (
-                    f"Deterministic diagnosis applied (AI synthesis fallback: {exc})"
+                    "Deterministic diagnosis applied (AI synthesis temporarily unavailable)"
                 ),
                 "primary_root_cause": root_causes[0]["code"] if root_causes else "NONE",
                 "contributing_factors": [rc["description"] for rc in root_causes[1:]],
@@ -992,7 +1008,7 @@ class DiagnosticsService:
                     rc["recommended_action"] for rc in root_causes if rc.get("recommended_action")
                 ],
                 "fallback": True,
-                "error": str(exc),
+                "error": _sanitize_error(exc, "AI synthesis unavailable"),
             }
 
     # --- Comprehensive Diagnostic Evaluation ---
@@ -1098,7 +1114,7 @@ class DiagnosticsService:
                     "affected_count": 0,
                     "details": "Database session unavailable for embedding backfill",
                 }
-            batch_size = int(params.get("batch_size", 50))
+            batch_size = max(1, min(int(params.get("batch_size", 50)), 500))
             stmt = (
                 select(Message)
                 .where(Message.embedding.is_(None), Message.text != "")
@@ -1125,9 +1141,14 @@ class DiagnosticsService:
                 }
 
             try:
-                from celery_worker import generate_embeddings_batch
+                try:
+                    from . import celery_worker
+                except ImportError:
+                    import celery_worker  # type: ignore[no-redef]
 
-                embeddings_list = generate_embeddings_batch([m.text or "" for m in messages])
+                embeddings_list = await asyncio.to_thread(
+                    celery_worker.generate_embeddings_batch, [m.text or "" for m in messages]
+                )
                 updated_count = 0
                 for m, emb in zip(messages, embeddings_list, strict=False):
                     if emb is not None:
@@ -1142,13 +1163,14 @@ class DiagnosticsService:
                         f"Successfully backfilled embeddings for {updated_count} message(s)."
                     ),
                 }
-            except Exception as exc:
+            except Exception:
+                logger.exception("Embedding backfill failed")
                 await db.rollback()
                 return {
                     "action": action,
                     "success": False,
                     "affected_count": 0,
-                    "details": f"Embedding backfill error: {exc}",
+                    "details": "Embedding backfill error",
                 }
 
         elif action == "CLEAR_LOG_BUFFER":

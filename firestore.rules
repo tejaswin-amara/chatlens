@@ -58,7 +58,9 @@ service cloud.firestore {
     // ===============================================================
 
     function isAuthenticated() {
-      return request.auth != null;
+      return request.auth != null &&
+             request.auth.token.email_verified == true &&
+             request.auth.token.get('allowlisted', false) == true;
     }
 
     function isOwner(userId) {
@@ -108,6 +110,7 @@ service cloud.firestore {
               isValidUrl(request.resource.data[field]));
     }
 
+    // shortcut: Firestore CEL lacks list/map value byte-size iteration -> upgrade when backend/Cloud Function mediates writes
     function isValidOptionalMap(field, maxKeys) {
       return !(field in request.resource.data) ||
              (request.resource.data[field] is map &&
@@ -150,8 +153,8 @@ service cloud.firestore {
              isValidOptionalString('summary', 1, 5000) &&
              isValidOptionalString('chatType', 1, 50) &&
              isValidOptionalString('insightType', 1, 50) &&
-             isValidOptionalList('tags', 20) &&
-             isValidOptionalMap('metrics', 20) &&
+             isValidOptionalList('tags', 10) &&
+             isValidOptionalMap('metrics', 10) &&
              (!('isPublic' in data) || data.isPublic is bool) &&
              (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
@@ -193,11 +196,12 @@ service cloud.firestore {
     }
 
     // Shared Insights:
-    // Public read so shared links can be viewed.
+    // Read allowed only when explicitly marked public or by the authenticated author.
     // Create by authenticated author only.
     // Update and delete restricted to original author.
     match /shared_insights/{insightId} {
-      allow read: if true;
+      allow read: if ('isPublic' in resource.data && resource.data.isPublic == true) ||
+                     (isAuthenticated() && resource.data.authorId == request.auth.uid);
 
       allow create: if isAuthenticated() &&
                        request.resource.data.authorId == request.auth.uid &&
