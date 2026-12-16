@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import AskBar from "../components/AskBar";
@@ -12,20 +12,100 @@ import Sidebar from "../components/Sidebar";
 import { Dashboard } from "../components/Dashboard";
 import ImportModal from "../components/ImportModal";
 import SparkStatusModal from "../components/SparkStatusModal";
+import TimetableModal from "../components/TimetableModal";
+import DeadlinesModal from "../components/DeadlinesModal";
+import ExamPrepModal from "../components/ExamPrepModal";
 import { cleanSenderName } from "../types";
 import type { ChatStats } from "../types";
+import { ApiError, useApi } from "../hooks/useApi";
+
+const capturedBarProps: Array<{ data: { datasets: Array<{ data: number[] }> }; options: { scales: { x: { ticks: { color: string } } } } }> = [];
 
 // Mock chart.js / react-chartjs-2 for Node SSR test environment
 vi.mock("react-chartjs-2", () => ({
-  Bar: () => <div data-testid="mock-bar-chart">Mock Bar Chart</div>,
+  Bar: (props: { data: { datasets: Array<{ data: number[] }> }; options: { scales: { x: { ticks: { color: string } } } } }) => {
+    capturedBarProps.push(props);
+    return <div data-testid="mock-bar-chart">Mock Bar Chart</div>;
+  },
 }));
 
-describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
+vi.mock("@/lib/firebase", () => ({
+  auth: { currentUser: null as null | { getIdToken: () => Promise<string> } },
+  isFirebaseConfigured: true,
+}));
+
+function runHook<T>(hookFn: () => T): T {
+  let result!: T;
+  function Harness() {
+    result = hookFn();
+    return null;
+  }
+  renderToStaticMarkup(<Harness />);
+  return result;
+}
+
+describe("Frontend Component & Hook Suite", () => {
+  beforeEach(() => {
+    capturedBarProps.length = 0;
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   describe("types.cleanSenderName", () => {
-    it("strips leading phone numbers or roll prefixes", () => {
-      expect(cleanSenderName("2520030286 Alice")).toBe("Alice");
+    it("strips leading phone numbers or roll prefixes without hardcoded PII overrides", () => {
+      expect(cleanSenderName("9900112233 Alice")).toBe("Alice");
       expect(cleanSenderName("+91 9876543210 Bob")).toBe("Bob");
-      expect(cleanSenderName("prudhvi sai kari")).toBe("Prudhvi Sai Kari");
+      expect(cleanSenderName("   Jane Doe  ")).toBe("Jane Doe");
+      expect(cleanSenderName("12345")).toBe("12345");
+    });
+  });
+
+  describe("useApi hook", () => {
+    it("propagates HTTP errors as ApiError instead of swallowing them", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue({
+          ok: false,
+          status: 401,
+          statusText: "Unauthorized",
+          json: async () => ({ detail: "Authentication required" }),
+        }),
+      );
+
+      const api = runHook(() => useApi());
+      await expect(api.validateSession()).rejects.toMatchObject({
+        name: "ApiError",
+        status: 401,
+        message: "Authentication required",
+      });
+      await expect(api.loadChats()).rejects.toBeInstanceOf(ApiError);
+      await expect(api.loadStats()).rejects.toBeInstanceOf(ApiError);
+      await expect(api.loadMessages("Group A")).rejects.toBeInstanceOf(ApiError);
+      await expect(api.searchMessages("Group A", "hi")).rejects.toBeInstanceOf(ApiError);
+      await expect(api.loadChatStats("Group A")).rejects.toBeInstanceOf(ApiError);
+      await expect(api.getSparkStatus()).rejects.toBeInstanceOf(ApiError);
+      await expect(api.loadTodayTimetable()).rejects.toBeInstanceOf(ApiError);
+      await expect(api.loadDeadlines()).rejects.toBeInstanceOf(ApiError);
+    });
+
+    it("routes exportChat through fetchWithAuth and encodes chat name", async () => {
+      const mockBlob = new Blob(["id,text\n"], { type: "text/csv" });
+      const fetchMock = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        blob: async () => mockBlob,
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const api = runHook(() => useApi());
+      const blob = await api.exportChat("CS Study/Group", "csv");
+      expect(blob).toBe(mockBlob);
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining("/api/chats/CS%20Study%2FGroup/export?format=csv"),
+        expect.objectContaining({ headers: expect.any(Headers) }),
+      );
     });
   });
 
@@ -37,7 +117,6 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
       expect(html).toContain('aria-label="Ask a question about your chats"');
       expect(html).toContain('aria-label="Send question"');
       expect(html).toContain('value="What was the homework?"');
-      // Button should NOT have the disabled attribute
       expect(html).not.toMatch(/<button[^>]*\sdisabled[=>\s]/);
     });
 
@@ -50,7 +129,7 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
   });
 
   describe("ChatHeader", () => {
-    it("renders chat title, tab switchers, and action buttons", () => {
+    it("renders chat title, semantic tablist, and action buttons", () => {
       const html = renderToStaticMarkup(
         <ChatHeader
           chatName="CSE-2026 Study Group"
@@ -71,6 +150,10 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
       );
 
       expect(html).toContain("CSE-2026 Study Group");
+      expect(html).toContain('role="tablist"');
+      expect(html).toContain('role="tab"');
+      expect(html).toContain('aria-selected="true"');
+      expect(html).toContain('aria-selected="false"');
       expect(html).toContain("Sender:");
       expect(html).toContain("Bob");
       expect(html).toContain('aria-label="Clear sender filter"');
@@ -113,11 +196,12 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
       expect(html).toContain("No messages in this chat.");
     });
 
-    it("renders messages with timestamps and formatted senders", () => {
+    it("renders IST timestamps, handles invalid dates safely, and aligns using currentUserName", () => {
       const ref = React.createRef<HTMLDivElement>();
       const msgs = [
         { sender: "Alice", text: "Hello there!", timestamp: "2026-10-15T10:00:00Z" },
         { sender: "Bob", text: "Hi Alice!", timestamp: "2026-10-15T10:05:00Z" },
+        { sender: "Alice", text: "Bad ts", timestamp: "not-a-date" },
       ];
       const html = renderToStaticMarkup(
         <MessageList
@@ -126,42 +210,52 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
           aiCards={[]}
           aiLoading={null}
           messagesEndRef={ref}
+          currentUserName="Bob"
         />
       );
       expect(html).toContain("Alice");
       expect(html).toContain("Hello there!");
       expect(html).toContain("Bob");
       expect(html).toContain("Hi Alice!");
+      // 10:00Z == 3:30 PM IST
+      expect(html).toContain("3:30 PM");
+      expect(html).not.toContain("Invalid Date");
     });
   });
 
   describe("Sidebar", () => {
-    it("renders branding, stats, and search bar with proper accessibility attributes", () => {
-      const chats = [
-        { name: "Group A", platform: "whatsapp", message_count: 150 },
-        { name: "Group B", platform: "telegram", message_count: 320 },
-      ];
-      const stats = { total_messages: 470, total_chats: 2 };
+    it("renders button chat items, caps stagger delay, and renders sign-out footer", () => {
+      const chats = Array.from({ length: 14 }, (_, idx) => ({
+        name: `Group ${idx + 1}`,
+        platform: idx % 2 === 0 ? "whatsapp" : "telegram",
+        message_count: 10 + idx,
+      }));
+      const stats = { total_messages: 200, total_chats: 14 };
       const html = renderToStaticMarkup(
         <Sidebar
           chats={chats}
-          currentChat="Group A"
+          currentChat="Group 1"
           globalStats={stats}
           sidebarOpen={true}
           onSelectChat={vi.fn()}
           onImportClick={vi.fn()}
           onSparkClick={vi.fn()}
           onCloseMobile={vi.fn()}
+          authEmail="student@example.edu"
+          onSignOut={vi.fn()}
         />
       );
 
       expect(html).toContain("ChatLens");
-      expect(html).toContain("470 messages · 2 chats");
+      expect(html).toContain("200 messages · 14 chats");
       expect(html).toContain('aria-label="Search chats"');
-      expect(html).toContain("Group A");
-      expect(html).toContain("Group B");
       expect(html).toContain("WA");
       expect(html).toContain("TG");
+      // Stagger delay is capped at 10 * 50 = 500ms
+      expect(html).toContain("animation-delay:500ms");
+      expect(html).not.toContain("animation-delay:650ms");
+      expect(html).toContain("student@example.edu");
+      expect(html).toContain("Sign out");
     });
   });
 
@@ -173,7 +267,7 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
       expect(html).toContain("motion-safe:animate-pulse");
     });
 
-    it("renders aggregated metrics and top contributors with filter buttons", () => {
+    it("maps backend 0..6 activity_by_day keys and uses AA-contrast chart ticks", () => {
       const sampleStats: ChatStats = {
         total_messages: 1000,
         total_words: 8500,
@@ -183,7 +277,7 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
           { name: "Bob", count: 400 },
         ],
         activity_by_hour: { "10": 200, "14": 500 },
-        activity_by_day: { Mon: 300, Fri: 700 },
+        activity_by_day: { "0": 300, "4": 700 },
       };
 
       const html = renderToStaticMarkup(
@@ -194,82 +288,98 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
       expect(html).toContain("8,500");
       expect(html).toContain("Night Owl");
       expect(html).toContain("Charlie");
-      expect(html).toContain("Alice");
       expect(html).toContain('aria-label="Filter messages by Alice"');
       expect(html).toContain('aria-label="Filter messages by Bob"');
+      expect(capturedBarProps).toHaveLength(2);
+      expect(capturedBarProps[1].data.datasets[0].data).toEqual([300, 0, 0, 0, 700, 0, 0]);
+      expect(capturedBarProps[1].options.scales.x.ticks.color).toBe("#a1a1aa");
     });
   });
 
-  describe("ImportModal", () => {
-    it("returns null when open is false", () => {
-      const api = {
-        uploadFile: vi.fn(),
-        getTaskStatus: vi.fn(),
-        checkTelegramStatus: vi.fn(),
-        sendTelegramCode: vi.fn(),
-        verifyTelegramCode: vi.fn(),
-        syncTelegramLive: vi.fn(),
-      };
-      const html = renderToStaticMarkup(
-        <ImportModal
-          open={false}
-          onClose={vi.fn()}
-          onImportComplete={vi.fn()}
-          onToast={vi.fn()}
-          api={api}
-        />
-      );
-      expect(html).toBe("");
-    });
+  describe("Native Dialog Modals", () => {
+    const api = {
+      uploadFile: vi.fn(),
+      getTaskStatus: vi.fn(),
+      checkTelegramStatus: vi.fn(),
+      sendTelegramCode: vi.fn(),
+      verifyTelegramCode: vi.fn(),
+      syncTelegramLive: vi.fn(),
+    };
 
-    it("renders modal dialog with tabs, upload area, and accessible close button", () => {
-      const api = {
-        uploadFile: vi.fn(),
-        getTaskStatus: vi.fn(),
-        checkTelegramStatus: vi.fn(),
-        sendTelegramCode: vi.fn(),
-        verifyTelegramCode: vi.fn(),
-        syncTelegramLive: vi.fn(),
-      };
+    it("ImportModal returns null when closed and renders native dialog + tablist + .zip support when open", () => {
+      expect(
+        renderToStaticMarkup(
+          <ImportModal open={false} onClose={vi.fn()} onImportComplete={vi.fn()} onToast={vi.fn()} api={api} />
+        )
+      ).toBe("");
+
       const html = renderToStaticMarkup(
-        <ImportModal
-          open={true}
-          onClose={vi.fn()}
-          onImportComplete={vi.fn()}
-          onToast={vi.fn()}
-          api={api}
-        />
+        <ImportModal open={true} onClose={vi.fn()} onImportComplete={vi.fn()} onToast={vi.fn()} api={api} />
       );
-      expect(html).toContain("Import Data");
+      expect(html).toContain("<dialog");
+      expect(html).not.toContain('role="dialog"');
+      expect(html).not.toContain("aria-modal");
+      expect(html).toContain('role="tablist"');
+      expect(html).toContain('aria-selected="true"');
+      expect(html).toContain('accept=".txt,.json,.zip"');
       expect(html).toContain('aria-label="Close dialog"');
-      expect(html).toContain("File Upload");
-      expect(html).toContain("Telegram Live");
       expect(html).toContain("Click or drag file here");
     });
-  });
 
-  describe("SparkStatusModal", () => {
-    it("returns null when open is false", () => {
-      const html = renderToStaticMarkup(
-        <SparkStatusModal open={false} onClose={vi.fn()} onRefresh={vi.fn()} />
-      );
-      expect(html).toBe("");
-    });
+    it("SparkStatusModal renders native dialog and returns null when closed", () => {
+      expect(
+        renderToStaticMarkup(<SparkStatusModal open={false} onClose={vi.fn()} onRefresh={vi.fn()} />)
+      ).toBe("");
 
-    it("renders modal header with accessible buttons when open", () => {
       const html = renderToStaticMarkup(
         <SparkStatusModal open={true} onClose={vi.fn()} onRefresh={vi.fn()} />
       );
+      expect(html).toContain("<dialog");
       expect(html).toContain("SPARK Personal Assistant Daemon");
       expect(html).toContain('aria-label="Refresh status"');
       expect(html).toContain('aria-label="Close dialog"');
+    });
+
+    it("TimetableModal supports P1..P13, associated labels, contrast button, and no T04 default", () => {
+      const html = renderToStaticMarkup(
+        <TimetableModal open={true} onClose={vi.fn()} onToast={vi.fn()} />
+      );
+      expect(html).toContain("<dialog");
+      expect(html).toContain("Period 13");
+      expect(html).toContain('for="tt-period"');
+      expect(html).toContain('text-brand-bg');
+      expect(html).not.toContain('value="25CS3112E"');
+      expect(html).toContain('aria-label="Close dialog"');
+    });
+
+    it("DeadlinesModal renders native dialog with accessible briefing controls", () => {
+      const html = renderToStaticMarkup(
+        <DeadlinesModal open={true} onClose={vi.fn()} onToast={vi.fn()} />
+      );
+      expect(html).toContain("<dialog");
+      expect(html).toContain("Academic Deadlines &amp; Milestones");
+      expect(html).toContain('aria-label="Custom briefing query"');
+      expect(html).toContain('aria-label="Close dialog"');
+    });
+
+    it("ExamPrepModal renders T05 milestones/courses without T04/Arduino/false sync copy", () => {
+      const html = renderToStaticMarkup(
+        <ExamPrepModal isOpen={true} onClose={vi.fn()} />
+      );
+      expect(html).toContain("<dialog");
+      expect(html).toContain("Term T05");
+      expect(html).toContain("DLAC (25CS3112E)");
+      expect(html).toContain("GENAI (25CS2207E)");
+      expect(html).toContain('aria-label="Close dialog"');
+      expect(html).not.toContain("Oct 2026");
+      expect(html).not.toContain("STM32H7");
+      expect(html).not.toContain("Synced with Telegram document intelligence");
     });
   });
 
   describe("Toast", () => {
     it("renders null when toasts array is empty", () => {
-      const html = renderToStaticMarkup(<Toast toasts={[]} onDismiss={vi.fn()} />);
-      expect(html).toBe("");
+      expect(renderToStaticMarkup(<Toast toasts={[]} onDismiss={vi.fn()} />)).toBe("");
     });
 
     it("renders toast notifications with message and dismiss button aria-label", () => {
@@ -285,13 +395,18 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
   });
 
   describe("WelcomePage & AiCard", () => {
-    it("renders WelcomePage with heading and summary", () => {
+    it("renders WelcomePage with Import CTA, summary, and zero hardcoded personal bot handle", () => {
       const html = renderToStaticMarkup(
-        <WelcomePage globalSummary="This is a summary of all recent academic chats." />
+        <WelcomePage
+          globalSummary="This is a summary of all recent academic chats."
+          onImportClick={vi.fn()}
+        />
       );
       expect(html).toContain("Welcome to ChatLens");
+      expect(html).toContain("Import Chat Data");
       expect(html).toContain("Global Chat Summary");
       expect(html).toContain("This is a summary of all recent academic chats.");
+      expect(html).not.toContain("https://t.me/");
     });
 
     it("renders AiCard with label and markdown formatted body", () => {
@@ -304,11 +419,23 @@ describe("Frontend Component Suite (SSR Markup & Accessibility)", () => {
   });
 
   describe("FormatAi", () => {
-    it("renders bold text and bullet points properly", () => {
-      const markdown = "- Point 1: **important**\n- Point 2: *normal*";
+    it("renders bold, italic, lists, fenced/inline code, and safe links while stripping unsafe schemes", () => {
+      const markdown = [
+        "- Point 1: **important** and `inline()`",
+        "1. Ordered [Docs](https://example.com) and [Bad](javascript:alert(1))",
+        "```ts",
+        "const x = 1;",
+        "```",
+      ].join("\n");
       const html = renderToStaticMarkup(<FormatAi text={markdown} />);
       expect(html).toContain("<strong>important</strong>");
-      expect(html).toContain("Point 1:");
+      expect(html).toContain("<code");
+      expect(html).toContain("inline()");
+      expect(html).toContain("<ol");
+      expect(html).toContain('href="https://example.com"');
+      expect(html).not.toContain("javascript:alert(1)");
+      expect(html).toContain("<pre");
+      expect(html).toContain("const x = 1;");
     });
   });
 });

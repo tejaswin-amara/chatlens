@@ -15,34 +15,60 @@ interface MessageListProps {
   hasMore?: boolean;
   loadingEarlier?: boolean;
   searchQuery?: string;
+  currentUserName?: string | null;
 }
 
 const SKELETON_WIDTHS = ["w-3/4", "w-2/3", "w-1/2", "w-2/3", "w-3/4", "w-1/2"];
+const IST_TZ = "Asia/Kolkata";
+
+function parseTimestamp(ts: string): Date | null {
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
 
 function formatDate(ts: string) {
-  const d = new Date(ts);
-  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  const d = parseTimestamp(ts);
+  if (!d) return ts || "Unknown date";
+  return d.toLocaleDateString("en-US", {
+    timeZone: IST_TZ,
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
 }
 
 function formatTime(ts: string) {
-  const d = new Date(ts);
-  return d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const d = parseTimestamp(ts);
+  if (!d) return "";
+  return d.toLocaleTimeString("en-US", {
+    timeZone: IST_TZ,
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function istDayKey(d: Date): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: IST_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(d);
 }
 
 function isSameDay(a: string, b: string) {
-  const da = new Date(a);
-  const db = new Date(b);
-  return (
-    da.getFullYear() === db.getFullYear() &&
-    da.getMonth() === db.getMonth() &&
-    da.getDate() === db.getDate()
-  );
+  const da = parseTimestamp(a);
+  const db = parseTimestamp(b);
+  if (!da || !db) return false;
+  return istDayKey(da) === istDayKey(db);
 }
 
 function isGrouped(prev: Message, curr: Message) {
   if (prev.sender !== curr.sender) return false;
-  const diff = Math.abs(new Date(curr.timestamp).getTime() - new Date(prev.timestamp).getTime());
-  return diff < 2 * 60 * 1000;
+  const pa = parseTimestamp(prev.timestamp);
+  const pb = parseTimestamp(curr.timestamp);
+  if (!pa || !pb) return false;
+  return Math.abs(pb.getTime() - pa.getTime()) < 2 * 60 * 1000;
 }
 
 export function MessageList({
@@ -55,6 +81,7 @@ export function MessageList({
   hasMore,
   loadingEarlier,
   searchQuery,
+  currentUserName,
 }: MessageListProps) {
   if (loading) {
     return (
@@ -77,13 +104,10 @@ export function MessageList({
     );
   }
 
-  // Find if there is any message sent by the main user (Prudhvi) in this message list
-  const hasUser = messages.some((msg) => {
-    const s = msg.sender.toLowerCase();
-    return s.includes("prudhvi") || s.includes("2520030286");
-  });
-
-  // Determine the first sender to assign left alignment (if no user present)
+  const normalizedMe = currentUserName?.trim().toLowerCase() || "";
+  const hasUser = normalizedMe
+    ? messages.some((msg) => msg.sender.toLowerCase().includes(normalizedMe))
+    : false;
   const firstSender = messages.length > 0 ? messages[0].sender : null;
 
   return (
@@ -91,6 +115,7 @@ export function MessageList({
       {hasMore && onLoadEarlier && (
         <div className="flex justify-center mb-4">
           <button
+            type="button"
             onClick={onLoadEarlier}
             disabled={loadingEarlier}
             className="px-4 py-1.5 rounded-full border border-brand-border bg-brand-card hover:bg-white/5 text-[0.75rem] text-brand-text-dim hover:text-brand-text transition-colors flex items-center gap-2 disabled:opacity-50 spring-click"
@@ -114,17 +139,15 @@ export function MessageList({
         const showDate = !prev || !isSameDay(prev.timestamp, msg.timestamp);
         const grouped = prev ? isGrouped(prev, msg) : false;
 
-        let isLeft = true;
-        if (hasUser) {
-          const s = msg.sender.toLowerCase();
-          isLeft = !(s.includes("prudhvi") || s.includes("2520030286"));
-        } else {
-          isLeft = msg.sender === firstSender;
-        }
+        const isLeft = hasUser
+          ? !msg.sender.toLowerCase().includes(normalizedMe)
+          : msg.sender === firstSender;
 
         const itemKey = msg.id ?? `${msg.sender}-${msg.timestamp}-${i}`;
+        const formattedTime = formatTime(msg.timestamp);
+
         return (
-          <div key={itemKey} className="animate-fade-in message-item-contain">
+          <div key={itemKey} className="animate-fade-in message-item-contain flex flex-col">
             {showDate && (
               <div className="flex items-center gap-3 my-4">
                 <div className="flex-1 h-px bg-brand-border" />
@@ -160,9 +183,11 @@ export function MessageList({
                 )}
               >
                 <span>{msg.text}</span>
-                <span className="text-[0.6rem] text-brand-text-dim ml-2 whitespace-nowrap">
-                  {formatTime(msg.timestamp)}
-                </span>
+                {formattedTime && (
+                  <span className="text-[0.6rem] text-brand-text-dim ml-2 whitespace-nowrap">
+                    {formattedTime}
+                  </span>
+                )}
               </div>
             </div>
           </div>

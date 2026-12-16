@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Search, Plus, MessageSquare, Bot, Calendar, Clock, BookOpen } from "lucide-react";
+import { Search, Plus, MessageSquare, Bot, Calendar, Clock, BookOpen, LogOut } from "lucide-react";
 import clsx from "clsx";
 import type { Chat } from "@/types";
 
@@ -17,6 +17,8 @@ interface SidebarProps {
   onDeadlinesClick?: () => void;
   onExamPrepClick?: () => void;
   onCloseMobile: () => void;
+  authEmail?: string | null;
+  onSignOut?: () => void;
 }
 
 export default function Sidebar({
@@ -31,6 +33,8 @@ export default function Sidebar({
   onDeadlinesClick,
   onExamPrepClick,
   onCloseMobile,
+  authEmail,
+  onSignOut,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -59,6 +63,7 @@ export default function Sidebar({
         </div>
         <div className="flex flex-col gap-2 mt-3">
           <button
+            type="button"
             onClick={() => {
               onImportClick();
               onCloseMobile();
@@ -69,6 +74,7 @@ export default function Sidebar({
           </button>
           {onSparkClick && (
             <button
+              type="button"
               onClick={() => {
                 onSparkClick();
                 onCloseMobile();
@@ -80,35 +86,38 @@ export default function Sidebar({
           )}
           {onTimetableClick && (
             <button
+              type="button"
               onClick={() => {
                 onTimetableClick();
                 onCloseMobile();
               }}
               className="w-full px-4 py-1.5 rounded-brand-sm border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 text-[0.75rem] font-medium transition-colors flex items-center justify-center gap-2 spring-click"
             >
-              <Calendar size={15} /> Timetable & Overrides
+              <Calendar size={15} /> Timetable &amp; Overrides
             </button>
           )}
           {onDeadlinesClick && (
             <button
+              type="button"
               onClick={() => {
                 onDeadlinesClick();
                 onCloseMobile();
               }}
               className="w-full px-4 py-1.5 rounded-brand-sm border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 text-[0.75rem] font-medium transition-colors flex items-center justify-center gap-2 spring-click"
             >
-              <Clock size={15} /> Deadlines & AI Voice
+              <Clock size={15} /> Deadlines &amp; AI Voice
             </button>
           )}
           {onExamPrepClick && (
             <button
+              type="button"
               onClick={() => {
                 onExamPrepClick();
                 onCloseMobile();
               }}
               className="w-full px-4 py-1.5 rounded-brand-sm border border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/20 text-purple-300 text-[0.75rem] font-medium transition-colors flex items-center justify-center gap-2 spring-click"
             >
-              <BookOpen size={15} /> Exam & Viva Prep
+              <BookOpen size={15} /> Exam &amp; Viva Prep
             </button>
           )}
         </div>
@@ -142,15 +151,16 @@ export default function Sidebar({
           </div>
         ) : (
           filtered.map((c, i) => (
-            <div
+            <button
+              type="button"
               key={c.name}
               onClick={() => {
                 onSelectChat(c.name);
                 onCloseMobile();
               }}
-              style={{ animationDelay: `${i * 50}ms` }}
+              style={{ animationDelay: `${Math.min(i, 10) * 50}ms` }}
               className={clsx(
-                "opacity-0 animate-fade-up-stagger p-3 rounded-brand-sm cursor-pointer transition-colors flex items-center gap-2.5 border",
+                "w-full text-left animate-fade-up-stagger p-3 rounded-brand-sm cursor-pointer transition-colors flex items-center gap-2.5 border",
                 currentChat === c.name
                   ? "bg-brand-accent-glow border-brand-border-active"
                   : "border-transparent hover:bg-brand-card-hover"
@@ -172,10 +182,27 @@ export default function Sidebar({
                   {c.message_count.toLocaleString()} msgs
                 </div>
               </div>
-            </div>
+            </button>
           ))
         )}
       </div>
+
+      {/* Authenticated User Footer */}
+      {authEmail && onSignOut && (
+        <div className="border-t border-brand-border p-3 px-4 flex items-center justify-between gap-2 text-xs text-brand-text-dim bg-brand-card/40">
+          <span className="truncate" title={authEmail}>
+            {authEmail}
+          </span>
+          <button
+            type="button"
+            onClick={onSignOut}
+            className="shrink-0 inline-flex items-center gap-1 rounded-md border border-brand-border px-2.5 py-1 font-medium text-brand-text hover:bg-white/5 transition-colors spring-click"
+          >
+            <LogOut size={12} />
+            Sign out
+          </button>
+        </div>
+      )}
     </aside>
   );
 }

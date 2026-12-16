@@ -66,21 +66,27 @@ export default function ChatHeader({
       </div>
 
       {/* Tab switcher */}
-      <div className="flex gap-2 bg-white/5 p-1 rounded-brand-sm">
-        {(["messages", "dashboard"] as const).map((tab) => (
-          <button
-            key={tab}
-            onClick={() => onViewChange(tab)}
-            className={clsx(
-              "px-3 py-1.5 rounded text-[0.8rem] font-semibold transition-all spring-click capitalize",
-              view === tab
-                ? "bg-brand-card text-brand-text-bright shadow-sm"
-                : "text-brand-text-dim hover:text-brand-text"
-            )}
-          >
-            {tab}
-          </button>
-        ))}
+      <div role="tablist" aria-label="Chat view" className="flex gap-2 bg-white/5 p-1 rounded-brand-sm">
+        {(["messages", "dashboard"] as const).map((tab) => {
+          const selected = view === tab;
+          return (
+            <button
+              key={tab}
+              type="button"
+              role="tab"
+              aria-selected={selected}
+              onClick={() => onViewChange(tab)}
+              className={clsx(
+                "px-3 py-1.5 rounded text-[0.8rem] font-semibold transition-all spring-click capitalize",
+                selected
+                  ? "bg-brand-card text-brand-text-bright shadow-sm border-b-2 border-brand-accent"
+                  : "text-brand-text-dim hover:text-brand-text"
+              )}
+            >
+              {tab}
+            </button>
+          );
+        })}
       </div>
 
       {/* Action tools */}

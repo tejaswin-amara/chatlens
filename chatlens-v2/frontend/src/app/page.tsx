@@ -11,7 +11,7 @@ import {
 } from "firebase/auth";
 
 import type { Chat, Message, ChatStats, GlobalStats, AiCardData, ToastData } from "@/types";
-import { useApi } from "@/hooks/useApi";
+import { ApiError, useApi } from "@/hooks/useApi";
 import { auth, isFirebaseConfigured } from "@/lib/firebase";
 
 import Sidebar from "@/components/Sidebar";
@@ -28,7 +28,7 @@ import { WelcomePage } from "@/components/WelcomePage";
 import Toast from "@/components/Toast";
 
 const PAGE_SIZE = 100;
-const AUTH_REQUIRED = process.env.NEXT_PUBLIC_REQUIRE_AUTH === "true";
+const BUILD_AUTH_REQUIRED = process.env.NEXT_PUBLIC_REQUIRE_AUTH === "true";
 
 export default function Home() {
   // ── Global state ──
@@ -36,11 +36,12 @@ export default function Home() {
   const [globalStats, setGlobalStats] = useState<GlobalStats>({ total_messages: 0, total_chats: 0 });
   const [globalSummary, setGlobalSummary] = useState<string | null>(null);
 
-  const [authChecked, setAuthChecked] = useState(!AUTH_REQUIRED || !isFirebaseConfigured);
+  const [authRequired, setAuthRequired] = useState(BUILD_AUTH_REQUIRED);
+  const [authChecked, setAuthChecked] = useState(BUILD_AUTH_REQUIRED && !isFirebaseConfigured);
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [authAccessGranted, setAuthAccessGranted] = useState(!AUTH_REQUIRED);
+  const [authAccessGranted, setAuthAccessGranted] = useState(!BUILD_AUTH_REQUIRED);
   const [authMessage, setAuthMessage] = useState<string | null>(
-    AUTH_REQUIRED && !isFirebaseConfigured
+    BUILD_AUTH_REQUIRED && !isFirebaseConfigured
       ? "Configure all NEXT_PUBLIC_FIREBASE_* settings for the Firebase project used by this backend."
       : null,
   );
@@ -60,7 +61,8 @@ export default function Home() {
   // ── Per-chat data & pagination ──
   const [messages, setMessages] = useState<Message[]>([]);
   const [chatStats, setChatStats] = useState<ChatStats | null>(null);
-  const [loadingView, setLoadingView] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const [searchingView, setSearchingView] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [hasMore, setHasMore] = useState(true);
 
@@ -80,20 +82,52 @@ export default function Home() {
   const [toasts, setToasts] = useState<ToastData[]>([]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const skipNextScrollRef = useRef(false);
   const api = useApi();
 
+  // Probe /api/auth/me on startup even when NEXT_PUBLIC_REQUIRE_AUTH wasn't baked in
   useEffect(() => {
-    if (!AUTH_REQUIRED || !isFirebaseConfigured) return;
+    if (authRequired) return;
+    let cancelled = false;
+    api
+      .validateSession()
+      .then(() => {
+        if (cancelled) return;
+        setAuthChecked(true);
+        setAuthAccessGranted(true);
+      })
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          setAuthRequired(true);
+          setAuthAccessGranted(false);
+          if (!isFirebaseConfigured) {
+            setAuthChecked(true);
+            setAuthMessage(
+              "Configure all NEXT_PUBLIC_FIREBASE_* settings for the Firebase project used by this backend.",
+            );
+          }
+          return;
+        }
+        setAuthChecked(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authRequired, api]);
+
+  useEffect(() => {
+    if (!authRequired || !isFirebaseConfigured) return;
     return onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       setAuthAccessGranted(false);
       setAuthChecked(true);
       setAuthMessage(null);
     });
-  }, []);
+  }, [authRequired]);
 
   useEffect(() => {
-    if (!AUTH_REQUIRED || !authChecked || !authUser || !isFirebaseConfigured) return;
+    if (!authRequired || !authChecked || !authUser || !isFirebaseConfigured) return;
     let cancelled = false;
     api
       .validateSession()
@@ -115,7 +149,7 @@ export default function Home() {
     return () => {
       cancelled = true;
     };
-  }, [authChecked, authUser, api]);
+  }, [authRequired, authChecked, authUser, api]);
 
   // ── Toast helper ──
   const showToast = useCallback((message: string, type: ToastData["type"]) => {
@@ -149,36 +183,88 @@ export default function Home() {
 
   // ── Initial data load ──
   useEffect(() => {
-    if (AUTH_REQUIRED && !authAccessGranted) return;
-    Promise.all([api.loadChats(), api.loadStats()]).then(([c, s]) => {
-      setChats(c);
-      setGlobalStats(s);
-    });
-    api.loadGlobalSummary().then(setGlobalSummary).catch((e) => setGlobalSummary(`Error: ${e.message}`));
-  }, [authAccessGranted]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!authChecked || (authRequired && !authAccessGranted)) return;
+    let cancelled = false;
+    Promise.all([api.loadChats(), api.loadStats()])
+      .then(([c, s]) => {
+        if (cancelled) return;
+        setChats(c);
+        setGlobalStats(s);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        showToast(e instanceof Error ? e.message : "Failed to load chats", "error");
+      });
+    api
+      .loadGlobalSummary()
+      .then((summary) => {
+        if (!cancelled) setGlobalSummary(summary);
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) {
+          setGlobalSummary(`Error: ${e instanceof Error ? e.message : "Failed to load summary"}`);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authChecked, authRequired, authAccessGranted, api, showToast]);
 
-  // ── Scroll to bottom on new content (when not searching) ──
+  // ── Scroll to bottom on new content (skipping Load Earlier prepends and search mode) ──
   useEffect(() => {
+    if (skipNextScrollRef.current) {
+      skipNextScrollRef.current = false;
+      return;
+    }
     if (!isSearching && !searchResults) {
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [messages, aiCards, aiLoading, isSearching, searchResults]);
 
+  const activeKey = currentChat ? `${currentChat}:${view}` : null;
+  const loadingView = searchingView || (activeKey !== null && loadedKey !== activeKey);
+
   // ── Load data when chat or view changes ──
   useEffect(() => {
-    if (!currentChat) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setLoadingView(true);
+    if (!currentChat || !activeKey) return;
+    let cancelled = false;
 
     if (view === "messages") {
-      api.loadMessages(currentChat, PAGE_SIZE, 0).then((msgs) => {
-        setMessages(msgs);
-        setHasMore(msgs.length === PAGE_SIZE);
-      }).finally(() => setLoadingView(false));
+      api
+        .loadMessages(currentChat, PAGE_SIZE, 0)
+        .then((msgs) => {
+          if (cancelled) return;
+          setMessages(msgs);
+          setHasMore(msgs.length === PAGE_SIZE);
+        })
+        .catch((e: unknown) => {
+          if (!cancelled) {
+            showToast(e instanceof Error ? e.message : "Failed to load messages", "error");
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadedKey(activeKey);
+        });
     } else {
-      api.loadChatStats(currentChat).then(setChatStats).finally(() => setLoadingView(false));
+      api
+        .loadChatStats(currentChat)
+        .then((stats) => {
+          if (!cancelled) setChatStats(stats);
+        })
+        .catch((e: unknown) => {
+          if (!cancelled) {
+            showToast(e instanceof Error ? e.message : "Failed to load chat stats", "error");
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setLoadedKey(activeKey);
+        });
     }
-  }, [currentChat, view]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    return () => {
+      cancelled = true;
+    };
+  }, [currentChat, view, activeKey, api, showToast]);
 
   // ── Pagination: Load earlier messages ──
   const handleLoadEarlier = async () => {
@@ -189,6 +275,7 @@ export default function Home() {
       if (older.length < PAGE_SIZE) {
         setHasMore(false);
       }
+      skipNextScrollRef.current = true;
       setMessages((prev) => [...older, ...prev]);
     } catch {
       showToast("Failed to load earlier messages", "error");
@@ -204,14 +291,14 @@ export default function Home() {
       setSearchResults(null);
       return;
     }
-    setLoadingView(true);
+    setSearchingView(true);
     try {
       const results = await api.searchMessages(currentChat, q);
       setSearchResults(results);
     } catch {
       showToast("Message search failed", "error");
     } finally {
-      setLoadingView(false);
+      setSearchingView(false);
     }
   };
 
@@ -225,10 +312,12 @@ export default function Home() {
       await api.deleteChat(currentChat);
       showToast(`Deleted chat "${currentChat}"`, "success");
       setCurrentChat(null);
-      Promise.all([api.loadChats(), api.loadStats()]).then(([c, s]) => {
-        setChats(c);
-        setGlobalStats(s);
-      });
+      Promise.all([api.loadChats(), api.loadStats()])
+        .then(([c, s]) => {
+          setChats(c);
+          setGlobalStats(s);
+        })
+        .catch(() => {});
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : "Failed to delete chat";
       showToast(msg, "error");
@@ -267,19 +356,9 @@ export default function Home() {
       showToast("No chat selected to export", "info");
       return;
     }
-    const apiBase = process.env.NEXT_PUBLIC_API_URL ?? "";
-    const url = `${apiBase}/api/chats/${encodeURIComponent(currentChat)}/export?format=${format}`;
     try {
-      const headers = new Headers();
-      if (AUTH_REQUIRED && auth.currentUser) {
-        headers.set("Authorization", `Bearer ${await auth.currentUser.getIdToken()}`);
-      }
-      const response = await fetch(url, { headers });
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({ detail: response.statusText }));
-        throw new Error(body.detail || response.statusText);
-      }
-      const downloadUrl = URL.createObjectURL(await response.blob());
+      const blob = await api.exportChat(currentChat, format);
+      const downloadUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = downloadUrl;
       a.download = `${currentChat.replace(/[^a-zA-Z0-9_-]/g, "_")}_export.${format}`;
@@ -368,10 +447,14 @@ export default function Home() {
   };
 
   const handleImportComplete = () => {
-    Promise.all([api.loadChats(), api.loadStats()]).then(([c, s]) => {
-      setChats(c);
-      setGlobalStats(s);
-    });
+    Promise.all([api.loadChats(), api.loadStats()])
+      .then(([c, s]) => {
+        setChats(c);
+        setGlobalStats(s);
+      })
+      .catch((e: unknown) => {
+        showToast(e instanceof Error ? e.message : "Failed to refresh chats", "error");
+      });
   };
 
   let displayedMessages = searchResults ?? messages;
@@ -381,25 +464,25 @@ export default function Home() {
     );
   }
 
-  if (AUTH_REQUIRED && (!authChecked || !authAccessGranted)) {
+  if (authRequired && (!authChecked || !authAccessGranted)) {
     const verifying = !authChecked;
     const signedInButDenied = Boolean(authUser && authChecked);
     return (
-      <main className="flex min-h-screen items-center justify-center bg-brand-bg p-6 text-brand-text">
+      <main className="flex min-h-dvh items-center justify-center bg-brand-bg p-6 text-brand-text">
         <section className="w-full max-w-md rounded-2xl border border-brand-border bg-brand-card p-8 shadow-2xl">
           <div className="mb-6 flex items-center gap-3">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-brand-primary/15 text-brand-primary">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-brand-accent/15 text-brand-accent">
               <Search size={23} />
             </div>
             <div>
               <h1 className="text-2xl font-semibold">ChatLens</h1>
-              <p className="text-sm text-brand-muted">Private chat analysis</p>
+              <p className="text-sm text-brand-text-dim">Private chat analysis</p>
             </div>
           </div>
           <h2 className="mb-2 text-lg font-semibold">
             {verifying ? "Verifying your session" : signedInButDenied ? "Access not granted" : "Sign in to continue"}
           </h2>
-          <p className="mb-5 text-sm leading-6 text-brand-muted">
+          <p className="mb-5 text-sm leading-6 text-brand-text-dim">
             {verifying
               ? "Checking your Firebase session and access permissions."
               : signedInButDenied
@@ -418,7 +501,7 @@ export default function Home() {
                   type="button"
                   onClick={() => void handleSignIn()}
                   disabled={authSubmitting || !isFirebaseConfigured}
-                  className="flex-1 rounded-lg bg-brand-primary px-4 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
+                  className="flex-1 rounded-lg bg-brand-accent px-4 py-3 font-semibold text-brand-bg disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   {authSubmitting ? "Signing in…" : "Sign in with Google"}
                 </button>
@@ -439,9 +522,10 @@ export default function Home() {
   }
 
   return (
-    <div className="flex w-full h-full text-[15px]">
+    <div className="flex w-full h-dvh overflow-hidden text-[15px]">
       {/* Mobile sidebar toggle */}
       <button
+        type="button"
         className="md:hidden fixed top-3 left-3 z-50 w-9 h-9 flex items-center justify-center rounded-brand-sm border border-brand-border bg-brand-card text-brand-text backdrop-blur-md spring-click"
         onClick={() => setSidebarOpen(!sidebarOpen)}
         aria-label="Toggle sidebar"
@@ -461,6 +545,8 @@ export default function Home() {
         onDeadlinesClick={() => setDeadlinesModalOpen(true)}
         onExamPrepClick={() => setExamPrepModalOpen(true)}
         onCloseMobile={() => setSidebarOpen(false)}
+        authEmail={authRequired && authUser ? (authUser.email ?? "Signed in") : null}
+        onSignOut={authRequired && authUser ? () => void handleSignOut() : undefined}
       />
 
       {/* Mobile sidebar backdrop overlay */}
@@ -471,18 +557,6 @@ export default function Home() {
         />
       )}
 
-      {AUTH_REQUIRED && authUser && (
-        <div className="fixed right-4 top-3 z-50 flex max-w-[70vw] items-center gap-3 rounded-lg border border-brand-border bg-brand-card/95 px-3 py-2 text-xs text-brand-muted shadow-lg backdrop-blur">
-          <span className="max-w-48 truncate">{authUser.email}</span>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            className="rounded-md border border-brand-border px-2 py-1 font-medium text-brand-text hover:bg-white/5"
-          >
-            Sign out
-          </button>
-        </div>
-      )}
       <main className="flex-1 flex flex-col min-w-0 bg-brand-bg relative">
         {currentChat ? (
           <>
@@ -502,9 +576,9 @@ export default function Home() {
               }}
               isSearching={isSearching}
               onExport={handleExport}
-              onExportJson={() => handleExportFormat("json")}
-              onExportCsv={() => handleExportFormat("csv")}
-              onDeleteChat={handleDeleteChat}
+              onExportJson={() => void handleExportFormat("json")}
+              onExportCsv={() => void handleExportFormat("csv")}
+              onDeleteChat={() => void handleDeleteChat()}
               senderFilter={senderFilter}
               onClearSenderFilter={() => setSenderFilter(null)}
             />
@@ -519,12 +593,13 @@ export default function Home() {
                   aria-label="Filter messages in this chat"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSearchSubmit()}
+                  onKeyDown={(e) => e.key === "Enter" && void handleSearchSubmit()}
                   className="flex-1 bg-transparent border-none text-[0.82rem] text-brand-text outline-none placeholder-brand-text-dim"
                   autoFocus
                 />
                 {searchResults && (
                   <button
+                    type="button"
                     onClick={() => {
                       setSearchResults(null);
                       setSearchQuery("");
@@ -546,10 +621,11 @@ export default function Home() {
                   aiCards={aiCards}
                   aiLoading={aiLoading}
                   messagesEndRef={messagesEndRef}
-                  onLoadEarlier={handleLoadEarlier}
+                  onLoadEarlier={() => void handleLoadEarlier()}
                   hasMore={hasMore && !searchResults}
                   loadingEarlier={loadingEarlier}
                   searchQuery={searchResults ? searchQuery : undefined}
+                  currentUserName={authUser?.displayName || authUser?.email?.split("@")[0] || null}
                 />
               ) : (
                 <Dashboard
@@ -564,7 +640,7 @@ export default function Home() {
               <AskBar
                 value={askInput}
                 onChange={setAskInput}
-                onAsk={handleAsk}
+                onAsk={() => void handleAsk()}
                 disabled={!!aiLoading}
               />
             )}
@@ -572,6 +648,7 @@ export default function Home() {
         ) : (
           <WelcomePage
             globalSummary={globalSummary}
+            onImportClick={() => setModalOpen(true)}
             onOpenTimetable={() => setTimetableModalOpen(true)}
             onOpenDeadlines={() => setDeadlinesModalOpen(true)}
             onOpenStatus={() => setSparkModalOpen(true)}

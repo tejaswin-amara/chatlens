@@ -100,20 +100,17 @@ export interface DeadlinesData {
   tasks: TaskDeadline[];
 }
 
-export interface MonitoringStatus {
+export interface TimetableOverrideResponse {
+  success: boolean;
+  id?: number;
+  room?: string;
   status: string;
-  monitored_chat_ids: number[];
-  total_monitored_chats: number;
-  total_saved_messages: number;
-  active_chats: { name: string; message_count: number }[];
-  gemini_model: string;
-  spark_mode: string;
+  queued?: boolean;
+  inbox_queued?: boolean;
+  message?: string;
 }
 
 export function cleanSenderName(sender: string): string {
   const cleaned = sender.replace(/^(\+?\d+[\d\s_-]*)/, "").trim();
-  if (cleaned.toLowerCase().replace(/\s+/g, " ") === "prudhvi sai kari") {
-    return "Prudhvi Sai Kari";
-  }
   return cleaned || sender;
 }

@@ -1,7 +1,5 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getAuth, connectAuthEmulator } from "firebase/auth";
-import { getFirestore, connectFirestoreEmulator } from "firebase/firestore";
-import { getStorage, connectStorageEmulator } from "firebase/storage";
 
 const firebaseConfig = {
   apiKey: process.env.NEXT_PUBLIC_FIREBASE_API_KEY || "",
@@ -16,8 +14,6 @@ export const isFirebaseConfigured = Object.values(firebaseConfig).every(
   (value) => value.trim().length > 0,
 );
 
-
-
 const fallbackConfig = {
   apiKey: "dummy-key-for-build",
   authDomain: "dummy.firebaseapp.com",
@@ -30,13 +26,9 @@ const fallbackConfig = {
 const effectiveConfig = isFirebaseConfigured ? firebaseConfig : fallbackConfig;
 export const app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
 export const auth = getAuth(app);
-export const db = getFirestore(app);
-export const storage = getStorage(app);
 
 if (process.env.NODE_ENV === "development" && typeof window !== "undefined") {
   if (process.env.NEXT_PUBLIC_USE_FIREBASE_EMULATORS === "true") {
     connectAuthEmulator(auth, "http://localhost:9099", { disableWarnings: true });
-    connectFirestoreEmulator(db, "localhost", 8080);
-    connectStorageEmulator(storage, "localhost", 9199);
   }
 }

@@ -7,7 +7,7 @@ import type {
   SparkStatus,
   TodayTimetable,
   DeadlinesData,
-  MonitoringStatus,
+  TimetableOverrideResponse,
 } from "@/types";
 
 const API_BASE =
@@ -15,11 +15,20 @@ const API_BASE =
   (typeof window !== "undefined" && window.location.port === "3000"
     ? "http://localhost:8000"
     : "");
-const AUTH_REQUIRED = process.env.NEXT_PUBLIC_REQUIRE_AUTH === "true";
 
-async function fetchJSON<T = unknown>(endpoint: string, opts?: RequestInit): Promise<T> {
+export class ApiError extends Error {
+  status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+async function fetchWithAuth(endpoint: string, opts?: RequestInit): Promise<Response> {
   const headers = new Headers(opts?.headers);
-  if (AUTH_REQUIRED && typeof window !== "undefined") {
+  if (typeof window !== "undefined") {
     const { auth } = await import("@/lib/firebase");
     const user = auth.currentUser;
     if (user) {
@@ -29,8 +38,13 @@ async function fetchJSON<T = unknown>(endpoint: string, opts?: RequestInit): Pro
   const res = await fetch(`${API_BASE}${endpoint}`, { ...opts, headers });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ detail: res.statusText }));
-    throw new Error(body.detail || body.error || res.statusText);
+    throw new ApiError(body.detail || body.error || res.statusText, res.status);
   }
+  return res;
+}
+
+async function fetchJSON<T = unknown>(endpoint: string, opts?: RequestInit): Promise<T> {
+  const res = await fetchWithAuth(endpoint, opts);
   return res.json();
 }
 
@@ -40,12 +54,9 @@ export function useApi() {
     [],
   );
 
-  const loadChats = useCallback(() => fetchJSON<Chat[]>("/api/chats").catch(() => []), []);
+  const loadChats = useCallback(() => fetchJSON<Chat[]>("/api/chats"), []);
 
-  const loadStats = useCallback(
-    () => fetchJSON<GlobalStats>("/api/stats").catch(() => ({ total_messages: 0, total_chats: 0 })),
-    [],
-  );
+  const loadStats = useCallback(() => fetchJSON<GlobalStats>("/api/stats"), []);
 
   const loadGlobalSummary = useCallback(
     () => fetchJSON<{ summary: string }>("/api/global_summarize").then((d) => d.summary),
@@ -55,8 +66,8 @@ export function useApi() {
   const loadMessages = useCallback(
     (chat: string, limit = 200, skip = 0) =>
       fetchJSON<Message[]>(
-        `/api/messages?chat_name=${encodeURIComponent(chat)}&limit=${limit}&skip=${skip}`
-      ).catch(() => []),
+        `/api/messages?chat_name=${encodeURIComponent(chat)}&limit=${limit}&skip=${skip}`,
+      ),
     [],
   );
 
@@ -66,10 +77,17 @@ export function useApi() {
       if (chat) params.append("chat_name", chat);
       if (query) params.append("query", query);
       if (sender) params.append("sender", sender);
-      return fetchJSON<Message[]>(`/api/messages/search?${params.toString()}`).catch(() => []);
+      return fetchJSON<Message[]>(`/api/messages/search?${params.toString()}`);
     },
     [],
   );
+
+  const exportChat = useCallback(async (chat: string, format: "json" | "csv") => {
+    const res = await fetchWithAuth(
+      `/api/chats/${encodeURIComponent(chat)}/export?format=${format}`,
+    );
+    return res.blob();
+  }, []);
 
   const deleteChat = useCallback(
     (chat: string) =>
@@ -80,7 +98,7 @@ export function useApi() {
   );
 
   const loadChatStats = useCallback(
-    (chat: string) => fetchJSON<ChatStats>(`/api/chats/${encodeURIComponent(chat)}/stats`).catch(() => null),
+    (chat: string) => fetchJSON<ChatStats>(`/api/chats/${encodeURIComponent(chat)}/stats`),
     [],
   );
 
@@ -130,18 +148,7 @@ export function useApi() {
     [],
   );
 
-  const getSparkStatus = useCallback(
-    () =>
-      fetchJSON<SparkStatus>("/api/spark/status").catch((e) => ({
-        status: "error",
-        mode: "unknown",
-        seen_messages: 0,
-        pending: [],
-        writes: [],
-        error: e.message,
-      })),
-    [],
-  );
+  const getSparkStatus = useCallback(() => fetchJSON<SparkStatus>("/api/spark/status"), []);
 
   const checkTelegramStatus = useCallback(
     () => fetchJSON<{ authorized: boolean }>("/api/telegram/auth/status"),
@@ -181,7 +188,7 @@ export function useApi() {
   );
 
   const loadTodayTimetable = useCallback(
-    () => fetchJSON<TodayTimetable>("/api/timetable/today").catch(() => ({ date: "", slots: [] })),
+    () => fetchJSON<TodayTimetable>("/api/timetable/today"),
     [],
   );
 
@@ -195,21 +202,15 @@ export function useApi() {
       status?: string;
       summary?: string;
     }) =>
-      fetchJSON<{ success: boolean; id: number; room?: string; status: string }>(
-        "/api/timetable/override",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(data),
-        },
-      ),
+      fetchJSON<TimetableOverrideResponse>("/api/timetable/override", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data),
+      }),
     [],
   );
 
-  const loadDeadlines = useCallback(
-    () => fetchJSON<DeadlinesData>("/api/deadlines").catch(() => ({ today: "", milestones: [], tasks: [] })),
-    [],
-  );
+  const loadDeadlines = useCallback(() => fetchJSON<DeadlinesData>("/api/deadlines"), []);
 
   const sayDeadlines = useCallback(
     (query?: string) =>
@@ -221,20 +222,6 @@ export function useApi() {
     [],
   );
 
-  const loadMonitoringStatus = useCallback(
-    () =>
-      fetchJSON<MonitoringStatus>("/api/monitoring/status").catch(() => ({
-        status: "offline",
-        monitored_chat_ids: [],
-        total_monitored_chats: 0,
-        total_saved_messages: 0,
-        active_chats: [],
-        gemini_model: "gemini-3.5-flash-lite",
-        spark_mode: "dry",
-      })),
-    [],
-  );
-
   return useMemo(
     () => ({
       validateSession,
@@ -243,6 +230,7 @@ export function useApi() {
       loadGlobalSummary,
       loadMessages,
       searchMessages,
+      exportChat,
       deleteChat,
       loadChatStats,
       runInsight,
@@ -259,7 +247,6 @@ export function useApi() {
       submitTimetableOverride,
       loadDeadlines,
       sayDeadlines,
-      loadMonitoringStatus,
     }),
     [
       validateSession,
@@ -268,6 +255,7 @@ export function useApi() {
       loadGlobalSummary,
       loadMessages,
       searchMessages,
+      exportChat,
       deleteChat,
       loadChatStats,
       runInsight,
@@ -284,7 +272,6 @@ export function useApi() {
       submitTimetableOverride,
       loadDeadlines,
       sayDeadlines,
-      loadMonitoringStatus,
     ],
   );
 }

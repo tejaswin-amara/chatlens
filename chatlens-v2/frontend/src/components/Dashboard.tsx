@@ -31,7 +31,7 @@ const chartOptions = (title: string) => ({
     title: {
       display: true,
       text: title,
-      color: "#71717a",
+      color: "#a1a1aa",
       font: { size: 12, weight: "normal" as const },
     },
     tooltip: {
@@ -44,12 +44,12 @@ const chartOptions = (title: string) => ({
   },
   scales: {
     x: {
-      ticks: { color: "#71717a", font: { size: 10 } },
+      ticks: { color: "#a1a1aa", font: { size: 10 } },
       grid: { color: "rgba(255,255,255,0.04)" },
       border: { color: "rgba(255,255,255,0.08)" },
     },
     y: {
-      ticks: { color: "#71717a", font: { size: 10 } },
+      ticks: { color: "#a1a1aa", font: { size: 10 } },
       grid: { color: "rgba(255,255,255,0.04)" },
       border: { color: "rgba(255,255,255,0.08)" },
     },
@@ -111,7 +111,9 @@ export function Dashboard({ chatStats, loading, onFilterSender }: DashboardProps
   const hourLabels = Array.from({ length: 24 }, (_, i) => `${i}:00`);
   const hourData = hourLabels.map((_, i) => chatStats.activity_by_hour[String(i)] ?? 0);
 
-  const dayData = DAY_LABELS.map((d) => chatStats.activity_by_day[d] ?? 0);
+  const dayData = DAY_LABELS.map(
+    (d, i) => chatStats.activity_by_day[String(i)] ?? chatStats.activity_by_day[d] ?? 0,
+  );
 
   const awards = chatStats.awards ? Object.entries(chatStats.awards) : [];
 

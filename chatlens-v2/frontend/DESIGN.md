@@ -12,7 +12,7 @@ ChatLens should feel like a premium, privacy-focused dashboard. It is an analyti
 - **Text**: `zinc-100` (`#f4f4f5`) for primary, `zinc-400` (`#a1a1aa`) for secondary.
 
 ## 3. Typography
-- **Font Family**: Inter (sans-serif) for ultimate readability.
+- **Font Family**: Inter when locally installed, with system sans-serif fallback (`system-ui`, `-apple-system`, `Segoe UI`, `Roboto`) for offline-safe builds and readability.
 - **Weights**: Regular (400) for body, Medium (500) for controls/labels, SemiBold (600) for headings.
 - **Scale**: Fluid scaling where possible. Base size 15px.
 
@@ -42,4 +42,4 @@ ChatLens should feel like a premium, privacy-focused dashboard. It is an analyti
 
 ## 9. Accessibility
 - Minimum contrast ratio of 4.5:1 for text.
-- Clear `:focus-visible` rings (`ring-2 ring-teal-500 ring-offset-2 ring-offset-background`).
+- Clear `:focus-visible` rings (`outline: 2px solid var(--color-brand-accent)` with `outline-offset: 2px`) compatible with Forced Colors Mode.
