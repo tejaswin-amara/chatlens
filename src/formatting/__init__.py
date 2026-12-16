@@ -2,8 +2,6 @@
 
 from src.formatting.templates import (
     get_standard_navigation_buttons,
-    render_attendance_card,
-    render_day_schedule,
     render_deadlines_card,
     render_proactive_reminder,
     render_status_card,
@@ -11,8 +9,6 @@ from src.formatting.templates import (
 
 __all__ = [
     "get_standard_navigation_buttons",
-    "render_attendance_card",
-    "render_day_schedule",
     "render_deadlines_card",
     "render_proactive_reminder",
     "render_status_card",

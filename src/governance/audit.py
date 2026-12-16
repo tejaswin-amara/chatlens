@@ -29,7 +29,6 @@ class GovernanceAuditLogger:
     def __init__(self, db_path: str | None = None) -> None:
         self._db_path = db_path
         self._initialized_dbs: set[str] = set()
-        self._ensure_schema()
 
     @property
     def db_path(self) -> str:
@@ -170,7 +169,7 @@ class GovernanceAuditLogger:
                     SET policy_verdict = ?, approver_id = ?, details = details || ' | ' || ?
                     WHERE event_id = ?
                     """,
-                    (verdict_str, str(approver_id), details, event_id),
+                    (verdict_str, str(approver_id), redact_pii(details), event_id),
                 )
                 return cursor.rowcount > 0
         except sqlite3.Error as e:

@@ -1,12 +1,58 @@
 """Centralized Message Template Engine for ChatLens Enterprise PA."""
 
+import json
 import re
 from datetime import date, datetime
 from typing import Any
 
+from src.config import settings
 from src.formatting.markdown_safety import extract_and_clean_urls, sanitize_markdown
 
 COURSE_METADATA: dict[str, dict[str, str]] = {
+    # T05 Courses
+    "DLAC": {
+        "name": "Deep Learning With Accelerated Computing",
+        "code": "25CS3112E",
+        "emoji": "⚡",
+        "keywords": r"\b(dlac|deep learning|accelerated computing|anitha)\b",
+    },
+    "CIS": {
+        "name": "Cloud Infrastructure And Services",
+        "code": "25CS2206E",
+        "emoji": "☁️",
+        "keywords": r"\b(cis|cloud infrastructure|divya priya)\b",
+    },
+    "CNNP": {
+        "name": "Computer Networks And Network Programming",
+        "code": "25CS2208E",
+        "emoji": "🌐",
+        "keywords": r"\b(cnnp|computer networks|network programming|alekhya)\b",
+    },
+    "GENAI": {
+        "name": "Generative Ai And Ai Platform Engineering",
+        "code": "25CS2207E",
+        "emoji": "🤖",
+        "keywords": r"\b(genai|gaipe|generative ai|ai platform)\b",
+    },
+    "GLBC": {
+        "name": "Global Logic Building Contest Practicum",
+        "code": "25UC0037",
+        "emoji": "🏆",
+        "keywords": r"\b(glbc|glbcp|global logic|contest practicum)\b",
+    },
+    "ISDG": {
+        "name": "Insights to Sustainable Development Goals",
+        "code": "25UC0032E",
+        "emoji": "🌱",
+        "keywords": r"\b(isdg|sdg|sustainable development|mineesha)\b",
+    },
+    "KABADDI": {
+        "name": "Kabaddi",
+        "code": "25SP2108E",
+        "emoji": "🏅",
+        "keywords": r"\b(kabaddi|kabbadi|raja gopal)\b",
+    },
+    # T04 Courses (retained for backward-compatible notice attribution)
     "ML": {
         "name": "Machine Learning",
         "code": "25SC2107E",
@@ -47,14 +93,31 @@ COURSE_METADATA: dict[str, dict[str, str]] = {
     },
 }
 
-CHAT_TO_COURSE: dict[int, str] = {
-    -5464066653: "ML",
-    -5309899409: "DSA",
-    -4997701423: "ESD",
-    -1003408628464: "GLBCP",
-    -1003956754765: "MENTEES",
-    -1003844611672: "DSA",
-}
+
+def _parse_chat_to_course(raw: str) -> dict[int, str]:
+    """Parse SPARK_CHAT_COURSES JSON or comma-separated chat_id:COURSE pairs."""
+    if not raw or not raw.strip():
+        return {}
+    stripped = raw.strip()
+    if stripped.startswith("{"):
+        try:
+            loaded = json.loads(stripped)
+            if isinstance(loaded, dict):
+                return {int(k): str(v).strip().upper() for k, v in loaded.items()}
+        except (ValueError, TypeError):
+            return {}
+    mapping: dict[int, str] = {}
+    for entry in stripped.replace(";", ",").split(","):
+        if ":" in entry:
+            cid_s, course_s = entry.split(":", 1)
+            try:
+                mapping[int(cid_s.strip())] = course_s.strip().upper()
+            except ValueError:
+                continue
+    return mapping
+
+
+CHAT_TO_COURSE: dict[int, str] = _parse_chat_to_course(settings.spark_chat_courses)
 
 
 def attribute_course(
@@ -76,12 +139,14 @@ def attribute_course(
         if re.search(meta["keywords"], text_lower):
             return key, meta["name"], meta["code"], meta["emoji"]
 
-    # 3. Chat ID mapping fallback
-    if chat_id and chat_id in CHAT_TO_COURSE:
-        ck = CHAT_TO_COURSE[chat_id]
-        if ck in COURSE_METADATA:
-            meta = COURSE_METADATA[ck]
-            return ck, meta["name"], meta["code"], meta["emoji"]
+    # 3. Chat ID mapping fallback (config-driven via SPARK_CHAT_COURSES)
+    if chat_id:
+        chat_map = CHAT_TO_COURSE or _parse_chat_to_course(settings.spark_chat_courses)
+        if chat_id in chat_map:
+            ck = chat_map[chat_id]
+            if ck in COURSE_METADATA:
+                meta = COURSE_METADATA[ck]
+                return ck, meta["name"], meta["code"], meta["emoji"]
 
     return "GENERAL", "Academic Notice", "", "📌"
 
@@ -265,57 +330,6 @@ def render_deadlines_card(
         lines.append("")
 
     lines.append("💡 *Tip: Tap `/today` for live classes or `/attendance` for safe bunk margins.*")
-    return sanitize_markdown("\n".join(lines))
-
-
-def render_day_schedule(
-    target_date: date,
-    slots: list[Any],
-    active_deadlines: list[dict[str, Any]] | None = None,
-    is_today: bool = True,
-    term: str = "T04",
-    section: str = "S-10",
-) -> str:
-    """Render structured academic schedule with live progression badges."""
-    day_label = "Today" if is_today else "Tomorrow"
-    date_str = target_date.strftime("%a, %d %b %Y")
-
-    lines: list[str] = [
-        f"📅 **Academic Schedule for {day_label} ({date_str})**",
-        f"🕒 *Term {term} • Section {section}*",
-        "",
-    ]
-
-    if not slots:
-        lines.append(
-            f"🎉 *No scheduled classes for {day_label.lower()} ({date_str}). Enjoy your break!*"
-        )
-    else:
-        for s in slots:
-            p_time = getattr(s, "period_time", f"Period {getattr(s, 'period', 1)}")
-            c_name = getattr(s, "course_name", getattr(s, "course", "Course"))
-            c_code = getattr(s, "course_code", "")
-            room = getattr(s, "room", "TBD")
-            faculty = getattr(s, "faculty", "Faculty")
-            c_type = getattr(s, "type", "Class")
-            status_icon = getattr(s, "status_icon", "⬡")
-
-            code_tag = f" (`{c_code}`)" if c_code else ""
-            lines.append(f"• **{p_time}** (P{getattr(s, 'period', 1)})")
-            lines.append(f"  └ {status_icon} **{c_name}**{code_tag}")
-            lines.append(f"     • Room: `{room}` | Faculty: {faculty} | Type: {c_type}")
-            lines.append("")
-
-    if active_deadlines:
-        lines.append("🚨 **Active Deadlines & Assessments Today**:")
-        for ev in active_deadlines:
-            c_name = ev.get("course_name") or ev.get("course_code") or "Academic Notice"
-            period = f" [{ev.get('period')}]" if ev.get("period") else ""
-            summary = ev.get("summary") or "Assessment / Task"
-            lines.append(f"• ⏰{period} **{c_name}**: {summary}")
-        lines.append("")
-
-    lines.append("💡 *Tip: Use `/tomorrow` for upcoming classes or `/exam` for lab exam dates.*")
     return sanitize_markdown("\n".join(lines))
 
 
@@ -507,42 +521,6 @@ def format_grouped_attendance(records: list[dict[str, Any]]) -> str:
     return sanitize_markdown("\n".join(lines).strip())
 
 
-def render_attendance_card(records: list[dict[str, Any]], now_dt: datetime) -> str:
-    """Render attendance summary card with exact bunk margins."""
-    lines = [
-        "📊 **Live Academic Attendance & Bunk Margins**",
-        f"🕒 *Source: KL ERP System (as of {now_dt.strftime('%d %b %Y')})*",
-        "",
-    ]
-
-    for r in records:
-        c_name = r.get("course_name") or r.get("course") or "Course"
-        c_code = r.get("course_code") or r.get("code") or ""
-        pct = float(r.get("percentage") or 0.0)
-        attended = r.get("attended", 0)
-        held = r.get("held") or r.get("conducted", 0)
-        bunks = r.get("safe_bunks", 0)
-
-        if pct >= 85.0:
-            badge = "🟢 Safe"
-            buffer_desc = f"**{bunks} classes** can be safely missed"
-        elif pct >= 80.0:
-            badge = "🟡 Borderline"
-            buffer_desc = f"**{bunks} classes** (Must attend next sessions)"
-        else:
-            badge = "🔴 Danger"
-            buffer_desc = "**0 classes** (Attendance recovery required)"
-
-        code_str = f" (`{c_code}`)" if c_code else ""
-        lines.append(f"• **{c_name}**{code_str}")
-        lines.append(f"  └ Current: **{pct:.1f}%** ({attended}/{held} attended) • {badge}")
-        lines.append(f"     • Bunk Buffer: {buffer_desc}")
-        lines.append("")
-
-    lines.append("💡 *Target threshold is 85.0%. Courses below 85% risk attendance condonation.*")
-    return sanitize_markdown("\n".join(lines))
-
-
 def render_proactive_reminder(
     course_name: str,
     course_code: str | None,
@@ -585,11 +563,6 @@ def get_standard_navigation_buttons(include_courses: bool = False) -> list[list[
     if include_courses:
         buttons.append([{"text": "📚 Courses", "callback_data": "cmd:courses"}])
     return buttons
-
-
-def get_courses_navigation_buttons() -> list[list[dict[str, str]]]:
-    """Return navigation keyboard including Courses button."""
-    return get_standard_navigation_buttons(include_courses=True)
 
 
 def render_event_receipt(
@@ -725,5 +698,5 @@ def render_courses_card(
         lines.append(f"     • Section: `{sec}` | Faculty: {fac}")
         lines.append("")
 
-    lines.append("💡 *Tip: 38 occupied periods/week. Period 6 is lunch break.*")
+    lines.append("💡 *Tip: 48 occupied periods/week. Period 6 is lunch break.*")
     return sanitize_markdown("\n".join(lines))

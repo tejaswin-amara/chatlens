@@ -430,3 +430,35 @@ async def test_run_reminders_ignores_undated_or_future_items(mock_valid_settings
             await guard(run_reminders())
 
         mock_send.assert_not_called()
+
+
+def test_should_send_startup_notify_helper():
+    from src.main import should_send_startup_notify
+
+    assert should_send_startup_notify(1000.0, last_notify=None, debounce_seconds=900) is True
+    assert should_send_startup_notify(1000.0, last_notify="500.0", debounce_seconds=900) is False
+    assert should_send_startup_notify(1400.0, last_notify="500.0", debounce_seconds=900) is True
+
+
+@pytest.mark.asyncio
+async def test_bot_callback_poll_commits_offset_after_handler_completion(mock_valid_settings):
+    from src.utils.deduplication import deduplicator
+
+    deduplicator.meta_set("telegram_bot_update_offset", "0")
+    with (
+        patch("src.notify.bot.bot.delete_webhook"),
+        patch("src.notify.bot.bot.set_my_commands"),
+        patch("src.notify.bot.bot.get_updates") as mock_get,
+        patch(
+            "src.ingestion.handlers.handle_bot_command",
+            new=AsyncMock(side_effect=RuntimeError("handler boom")),
+        ),
+        patch("src.notify.bot.bot.send"),
+    ):
+        mock_get.side_effect = [
+            {"result": [{"update_id": 42, "message": {"text": "/today", "from": {"id": 12345}}}]},
+            asyncio.CancelledError(),
+        ]
+        with pytest.raises(asyncio.CancelledError):
+            await guard(bot_callback_poll())
+        assert deduplicator.meta_get("telegram_bot_update_offset") == "43"

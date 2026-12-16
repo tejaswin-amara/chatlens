@@ -71,11 +71,15 @@ def main() -> int:
         f"{simd_res['mean_latency_us']:>8.2f} µs    | "
         f"{'PASS' if simd_pass else 'FAIL'}"
     )
-    print(
-        f"{'Turbovec 4-Bit Vector RAG':<34} | "
-        f"{vec_res['mean_latency_us']:>8.2f} µs    | "
-        f"{'PASS' if vec_pass else 'FAIL'}"
+    vec_status = (
+        f"{'PASS' if vec_res['mean_latency_us'] < 500.0 else 'FAIL'}"
+        if vec_res["available"]
+        else "SKIP"
     )
+    vec_lat_str = (
+        f"{vec_res['mean_latency_us']:>8.2f} µs    " if vec_res["available"] else f"{'N/A':>11}    "
+    )
+    print(f"{'Turbovec 4-Bit Vector RAG':<34} | {vec_lat_str} | {vec_status}")
 
     print("\n" + "-" * 72)
     print(f"{'End-to-End System Gate':<34} | {'Measured Value':<14} | {'Acceptance Gate'}")

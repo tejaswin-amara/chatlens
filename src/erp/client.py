@@ -17,6 +17,7 @@ from src.erp.scrapers import (
     parse_marks_records,
     parse_timetable_records,
 )
+from src.utils import clock
 from src.utils.db import get_connection
 from src.utils.deduplication import deduplicator
 from src.utils.logging import get_logger
@@ -67,7 +68,6 @@ class KLUERPClient:
         self._login_lock = asyncio.Lock()
         self._last_login_time: float = 0.0
         self._genai_client: Any = None
-        self._load_cached_session()
 
     def _get_genai_client(self) -> Any:
         if self._genai_client is None and settings.gemini_api_key.get_secret_value():
@@ -147,15 +147,12 @@ class KLUERPClient:
         return []
 
     def _load_cached_session(self) -> None:
-        cached = deduplicator.meta_get("erp_session_cookies")
-        if cached:
-            try:
-                self._cookies = json.loads(cached)
-            except Exception:
-                self._cookies = {}
+        # Cookies are kept strictly in memory (never persisted unencrypted to SQLite).
+        return
 
     def _save_session(self) -> None:
-        deduplicator.meta_set("erp_session_cookies", json.dumps(self._cookies))
+        # Cookies are kept strictly in memory (never persisted unencrypted to SQLite).
+        return
 
     def _get_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -173,6 +170,11 @@ class KLUERPClient:
 
         try:
             from google.genai import types
+
+            today = clock.today_ist().strftime("%Y-%m-%d")
+            if not deduplicator.check_and_increment_llm_budget(today, settings.gemini_daily_budget):
+                logger.warning("LLM daily budget exhausted; skipping ERP captcha OCR")
+                return ""
 
             client = self._get_genai_client()
             if not client:
@@ -363,7 +365,11 @@ class KLUERPClient:
             return res.text
 
     async def get_attendance(
-        self, academic_year: str = "29", semester_id: str = "2"
+        self,
+        academic_year: str = "29",
+        semester_id: str = "2",
+        *,
+        update_cache: bool = True,
     ) -> list[dict[str, Any]]:
         """Scrapes and returns verified course-wise attendance metrics."""
         try:
@@ -407,7 +413,8 @@ class KLUERPClient:
                             )
                 records = parse_attendance_records(res.text)
                 if records:
-                    deduplicator.meta_set("erp_attendance_cache", json.dumps(records))
+                    if update_cache:
+                        deduplicator.meta_set("erp_attendance_cache", json.dumps(records))
                     return records
         except Exception as e:
             logger.error("Failed to query ERP attendance", error=str(e))
@@ -450,7 +457,11 @@ class KLUERPClient:
         return []
 
     async def get_marks(
-        self, academic_year: str = "29", semester_id: str = "2"
+        self,
+        academic_year: str = "29",
+        semester_id: str = "2",
+        *,
+        update_cache: bool = True,
     ) -> list[dict[str, Any]]:
         """Scrapes and returns internal assessment marks."""
         try:
@@ -488,7 +499,8 @@ class KLUERPClient:
                             )
                 records = parse_marks_records(res.text)
                 if records:
-                    self._save_marks_cache(academic_year, semester_id, records)
+                    if update_cache:
+                        self._save_marks_cache(academic_year, semester_id, records)
                     return records
         except Exception as e:
             logger.error("Failed to query ERP marks", error=str(e))

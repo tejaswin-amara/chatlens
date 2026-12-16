@@ -17,6 +17,14 @@ from src.utils import clock
 from src.utils.deduplication import deduplicator
 
 
+@pytest.fixture(autouse=True)
+def _mock_erp_credentials(monkeypatch):
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(settings, "erp_username", "test_erp_user")
+    monkeypatch.setattr(settings, "erp_password", SecretStr("test_erp_pass"))
+
+
 def test_next_sync_run_mon_morning():
     # Monday 06:00 IST -> Expected next run: Monday 07:15 IST
     # 2026-11-09 is a Monday
@@ -603,3 +611,108 @@ async def test_sync_once_emits_outbox_events(tmp_path, monkeypatch):
         payload = att_event["payload"]
         assert payload["deltas_count"] == 1
         assert payload["deltas"][0]["course_code"] == "25CS3112E"
+
+
+@pytest.mark.asyncio
+async def test_klu_erp_client_and_sync_once_detects_live_deltas():
+    """Integration test: KLUERPClient + sync_once must not overwrite cache before delta diff."""
+    from types import SimpleNamespace
+
+    from pydantic import SecretStr
+
+    from src.erp.client import klu_erp
+
+    settings.erp_username = "test_user"
+    settings.erp_password = SecretStr("test_pass")
+
+    # Baseline caches
+    prior_att = [
+        {
+            "course_code": "25CS3112E",
+            "course_name": "Deep Learning With Accelerated Computing",
+            "ltps": "S",
+            "conducted": 10,
+            "attended": 10,
+            "percentage": 100.0,
+        }
+    ]
+    prior_marks = [
+        {
+            "course_code": "25CS3112E",
+            "component": "Mid-Term 1",
+            "secured_marks": 24.0,
+            "max_marks": 30.0,
+            "percentage": 80.0,
+        }
+    ]
+    deduplicator.meta_set("erp_attendance_cache", json.dumps(prior_att))
+    deduplicator.meta_set("erp_marks_cache", json.dumps(prior_marks))
+
+    new_att = [
+        {
+            "course_code": "25CS3112E",
+            "course_name": "Deep Learning With Accelerated Computing",
+            "ltps": "S",
+            "conducted": 11,
+            "attended": 11,
+            "percentage": 100.0,
+        }
+    ]
+    new_marks = prior_marks + [
+        {
+            "course_code": "25CS3112E",
+            "component": "Mid-Term 2",
+            "secured_marks": 29.0,
+            "max_marks": 30.0,
+            "percentage": 96.67,
+        }
+    ]
+
+    agent = AcademicERPSyncAgent()
+    fake_res = SimpleNamespace(status_code=200, url="https://newerp.kluniversity.in/ok", text="ok")
+    fake_http = AsyncMock()
+    fake_http.post = AsyncMock(return_value=fake_res)
+    fake_cm = AsyncMock()
+    fake_cm.__aenter__ = AsyncMock(return_value=fake_http)
+    fake_cm.__aexit__ = AsyncMock(return_value=False)
+
+    with (
+        patch.object(
+            klu_erp, "fetch_page", new=AsyncMock(return_value='<input name="_csrf" value="tok">')
+        ),
+        patch.object(klu_erp, "_get_http_client", return_value=fake_cm),
+        patch("src.erp.client.parse_attendance_records", return_value=new_att),
+        patch("src.erp.client.parse_marks_records", return_value=new_marks),
+        patch.object(klu_erp, "get_exam_seating", new=AsyncMock(return_value=[])),
+    ):
+        res = await agent.sync_once(send_alerts=False)
+        assert res["success"] is True
+        assert res["attendance_deltas"] == 1
+        assert res["marks_deltas"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_once_all_stages_fail_sets_success_false():
+    from pydantic import SecretStr
+
+    settings.erp_username = "test_user"
+    settings.erp_password = SecretStr("test_pass")
+    agent = AcademicERPSyncAgent()
+
+    with (
+        patch(
+            "src.erp.client.klu_erp.get_attendance",
+            new=AsyncMock(side_effect=RuntimeError("att down")),
+        ),
+        patch(
+            "src.erp.client.klu_erp.get_marks",
+            new=AsyncMock(side_effect=RuntimeError("marks down")),
+        ),
+        patch(
+            "src.erp.client.klu_erp.get_exam_seating",
+            new=AsyncMock(side_effect=RuntimeError("seat down")),
+        ),
+    ):
+        res = await agent.sync_once(send_alerts=False)
+        assert res["success"] is False
+        assert "All ERP sync stages failed" in res["reason"]

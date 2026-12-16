@@ -40,7 +40,13 @@ class WorkspaceCircuitBreaker:
         self._consecutive_errors: int = 0
         self._open_until: float = 0.0
         self._notified_owner: bool = False
-        self._load_state()
+        self._loaded_db: str | None = None
+
+    def _ensure_loaded(self) -> None:
+        target_db = deduplicator.db_path
+        if self._loaded_db != target_db:
+            self._load_state()
+            self._loaded_db = target_db
 
     def _load_state(self) -> None:
         try:
@@ -68,6 +74,7 @@ class WorkspaceCircuitBreaker:
 
     @property
     def state(self) -> CircuitState:
+        self._ensure_loaded()
         now = time.time()
         if now < self._open_until:
             return CircuitState.OPEN
@@ -84,6 +91,7 @@ class WorkspaceCircuitBreaker:
 
     def record_success(self) -> None:
         """Record successful downstream API write and restore circuit to CLOSED."""
+        self._ensure_loaded()
         self._consecutive_errors = 0
         self._open_until = 0.0
         self._notified_owner = False
@@ -114,6 +122,7 @@ class WorkspaceCircuitBreaker:
         if not self.is_rate_limit_error(exc):
             return False
 
+        self._ensure_loaded()
         self._consecutive_errors += 1
         should_notify = False
 

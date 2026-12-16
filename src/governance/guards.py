@@ -12,6 +12,20 @@ import time
 import unicodedata
 from dataclasses import dataclass
 
+from src.utils.redaction import (
+    AADHAAR_RE,
+    BOT_TOKEN_RE,
+    EMAIL_RE,
+    GEMINI_API_KEY_RE,
+    GITHUB_TOKEN_RE,
+    GOOGLE_API_KEY_RE,
+    OPENAI_KEY_RE,
+    PHONE_GENERAL_RE,
+    ROLL_NO_RE,
+    URL_RE,
+    apply_redaction_rules,
+)
+
 # Deterministic Prompt Injection & Jailbreak Heuristics
 INJECTION_PATTERNS = [
     re.compile(
@@ -35,31 +49,18 @@ INJECTION_PATTERNS = [
     re.compile(r"(?i)\b(?:drop\s+table|delete\s+from|rm\s+-rf)\b"),
 ]
 
-# Zero-Disclosure PII & Credential Scrubbing Patterns
+# Zero-Disclosure PII & Credential Scrubbing Patterns (reusing canonical compiled regexes)
 PII_PATTERNS = [
-    # Aadhaar / Indian National IDs (12 digits)
-    (re.compile(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b"), "[AADHAAR_REDACTED]"),
-    # Student University Roll Numbers (e.g., 2520030286)
-    (re.compile(r"\b2[0-9]{9}\b"), "[ROLL_NO_REDACTED]"),
-    # Telegram Bot Tokens (e.g., 8691846900:AAFk...)
-    (re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"), "[BOT_TOKEN_REDACTED]"),
-    # Google API Keys (AIza... or AQ.Ab...)
-    (re.compile(r"\bAIza[0-9A-Za-z-_]{35}\b"), "[API_KEY_REDACTED]"),
-    (re.compile(r"\bAQ\.[A-Za-z0-9_-]{30,}\b"), "[API_KEY_REDACTED]"),
-    # Phone numbers (E.164, 5+5 Indian format, 3-3-4 international, and 10-digit contiguous)
-    (
-        re.compile(
-            r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:\d{5}[-.\s]?\d{5}|\d{3}[-.\s]?\d{3}[-.\s]?\d{4}|\d{10})(?!\d)"
-        ),
-        "[PHONE_REDACTED]",
-    ),
-    # Email addresses
-    (
-        re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-        "[EMAIL_REDACTED]",
-    ),
-    # HTTP/HTTPS URLs
-    (re.compile(r"https?://\S+"), "[URL_REDACTED]"),
+    (AADHAAR_RE, "[AADHAAR_REDACTED]"),
+    (ROLL_NO_RE, "[ROLL_NO_REDACTED]"),
+    (BOT_TOKEN_RE, "[BOT_TOKEN_REDACTED]"),
+    (GOOGLE_API_KEY_RE, "[API_KEY_REDACTED]"),
+    (GEMINI_API_KEY_RE, "[API_KEY_REDACTED]"),
+    (GITHUB_TOKEN_RE, "[API_KEY_REDACTED]"),
+    (OPENAI_KEY_RE, "[API_KEY_REDACTED]"),
+    (PHONE_GENERAL_RE, "[PHONE_REDACTED]"),
+    (EMAIL_RE, "[EMAIL_REDACTED]"),
+    (URL_RE, "[URL_REDACTED]"),
 ]
 
 
@@ -122,13 +123,7 @@ class InputGuard:
     @classmethod
     def redact_pii(cls, text: str) -> str:
         """Scrub personal identifiable information and secrets with zero disclosure."""
-        if not text:
-            return ""
-
-        sanitized = text
-        for pattern, replacement in PII_PATTERNS:
-            sanitized = pattern.sub(replacement, sanitized)
-        return sanitized
+        return apply_redaction_rules(text, PII_PATTERNS)
 
     @classmethod
     def sanitize_and_wrap(

@@ -1,10 +1,12 @@
 """Google Tasks Adapter for creating tasks with course code tags and due dates."""
 
+import json
 from datetime import datetime
 from typing import Any
 
 from tenacity import retry, stop_after_attempt, wait_exponential
 
+from src.utils.db import record_write
 from src.utils.logging import get_logger
 from src.workspace.auth import workspace_auth
 
@@ -55,21 +57,11 @@ class TasksSync:
                     return item
 
         created = service.tasks().insert(tasklist="@default", body=task_body).execute()
-        import json
-        import time
-
-        from src.utils.db import get_connection
-
-        with get_connection() as conn:
-            conn.execute(
-                "INSERT INTO writes (ts, kind, event_id, prior_json) VALUES (?, ?, ?, ?)",
-                (
-                    time.time(),
-                    "insert",
-                    created["id"],
-                    json.dumps({"action": "delete", "source": "tasks"}),
-                ),
-            )
+        record_write(
+            "insert",
+            created["id"],
+            json.dumps({"action": "delete", "source": "tasks"}),
+        )
         logger.info("Created Google Task", task_id=created.get("id"), title=clean_title)
         return created
 

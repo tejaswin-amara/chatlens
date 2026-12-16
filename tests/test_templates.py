@@ -8,7 +8,6 @@ from src.formatting.templates import (
     calculate_urgency,
     get_standard_navigation_buttons,
     group_and_consolidate_notices,
-    render_attendance_card,
     render_deadlines_card,
     render_proactive_reminder,
     render_status_card,
@@ -90,12 +89,15 @@ def test_sanitize_markdown_balances_tokens():
     assert sanitize_markdown(balanced) == balanced
 
 
-def test_group_and_consolidate_fragmented_notices():
+def test_group_and_consolidate_fragmented_notices(monkeypatch):
+    from src.formatting import templates as tpl_mod
+
+    monkeypatch.setitem(tpl_mod.CHAT_TO_COURSE, -1001, "ML")
     today = date(2026, 10, 25)
     fragmented_items = [
         {
             "id": 6,
-            "chat_id": -5464066653,
+            "chat_id": -1001,
             "event": {
                 "summary": "Upload your moocs certificates at the earliest",
                 "course_name": None,
@@ -104,7 +106,7 @@ def test_group_and_consolidate_fragmented_notices():
         },
         {
             "id": 5,
-            "chat_id": -5464066653,
+            "chat_id": -1001,
             "event": {
                 "summary": "donot modify the certificates and upload",
                 "course_name": None,
@@ -113,7 +115,7 @@ def test_group_and_consolidate_fragmented_notices():
         },
         {
             "id": 3,
-            "chat_id": -5464066653,
+            "chat_id": -1001,
             "event": {
                 "summary": "Submit immediately as today is the last date",
                 "course_name": None,
@@ -122,7 +124,7 @@ def test_group_and_consolidate_fragmented_notices():
         },
         {
             "id": 2,
-            "chat_id": -5464066653,
+            "chat_id": -1001,
             "event": {
                 "summary": (
                     "All the students, upload your moocs certification in the below drive link: "
@@ -201,32 +203,6 @@ def test_render_status_card():
     assert "confirm" in card
     assert "10 monitored course channels" in card
     assert "gemini-3.5-flash-lite" in card
-
-
-def test_render_attendance_card():
-    now_dt = datetime(2026, 10, 25, 10, 30, 0)
-    records = [
-        {
-            "course_name": "Machine Learning",
-            "course_code": "25SC2107E",
-            "percentage": 91.0,
-            "attended": 19,
-            "held": 21,
-            "safe_bunks": 1,
-        },
-        {
-            "course_name": "Embedded System Design & IoT",
-            "course_code": "25EC2206E",
-            "percentage": 82.0,
-            "attended": 23,
-            "held": 28,
-            "safe_bunks": 0,
-        },
-    ]
-    card = render_attendance_card(records, now_dt)
-    assert "📊 **Live Academic Attendance & Bunk Margins**" in card
-    assert "🟢 Safe" in card
-    assert "🟡 Borderline" in card
 
 
 def test_render_proactive_reminder():

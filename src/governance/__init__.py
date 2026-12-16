@@ -5,8 +5,8 @@
 - GovernanceAuditLogger: Append-only SQLite forensic telemetry and audit trail
 """
 
-from src.governance.audit import audit_logger
-from src.governance.guards import UntrustedInput, input_guard
+from src.governance.audit import GovernanceAuditLogger, audit_logger
+from src.governance.guards import InputGuard, UntrustedInput, input_guard
 from src.governance.policy_engine import (
     ActionTier,
     PolicyEvaluationResult,

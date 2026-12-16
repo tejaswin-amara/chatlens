@@ -33,7 +33,7 @@ async def bot_callback_poll() -> None:
         handle_bot_command,
         handle_undo_command,
     )
-    from src.notify.bot import bot
+    from src.notify.bot import BotRateLimitedError, bot
     from src.utils.deduplication import deduplicator
 
     await asyncio.to_thread(bot.delete_webhook)
@@ -54,9 +54,18 @@ async def bot_callback_poll() -> None:
         try:
             try:
                 updates = await asyncio.wait_for(
-                    asyncio.to_thread(bot.get_updates, offset, 1),
+                    asyncio.to_thread(
+                        bot.get_updates,
+                        offset,
+                        1,
+                        max_sleep=0.0,
+                        conflict_sleep=0.0,
+                    ),
                     timeout=35.0,
                 )
+            except BotRateLimitedError as rate_err:
+                await asyncio.sleep(min(rate_err.retry_after, 60))
+                continue
             except TimeoutError:
                 logger.debug("get_updates poll timed out, cycling loop")
                 continue
@@ -64,8 +73,6 @@ async def bot_callback_poll() -> None:
             if updates and "result" in updates:
                 for up in updates["result"]:
                     update_id = up.get("update_id", offset)
-                    offset = max(offset, update_id + 1)
-                    deduplicator.meta_set("telegram_bot_update_offset", str(offset))
 
                     if "callback_query" in up:
                         cb = up["callback_query"]
@@ -127,6 +134,8 @@ async def bot_callback_poll() -> None:
                                     logger.debug(
                                         "Failed to send error notification", error=str(send_err)
                                     )
+                    offset = max(offset, update_id + 1)
+                    deduplicator.meta_set("telegram_bot_update_offset", str(offset))
             await asyncio.sleep(0.2)
         except asyncio.CancelledError:
             raise
@@ -351,6 +360,48 @@ def _install_signal_handlers(loop, stop_event: asyncio.Event) -> None:
                 pass
 
 
+_UNSET = object()
+
+
+def should_send_startup_notify(
+    now_ts: float,
+    last_notify: str | None | object = _UNSET,
+    debounce_seconds: int | float | None = None,
+) -> bool:
+    """Return True if startup notification is outside the restart debounce window."""
+    if last_notify is _UNSET:
+        from src.utils.deduplication import deduplicator
+
+        last_val = deduplicator.meta_get("last_startup_notify_ts")
+    else:
+        last_val = last_notify  # type: ignore[assignment]
+
+    if not last_val:
+        return True
+
+    if debounce_seconds is None:
+        raw_window = getattr(settings, "startup_debounce_seconds", 900)
+        if not isinstance(raw_window, (int, float)) or hasattr(raw_window, "assert_called"):
+            debounce_sec = 900.0
+        else:
+            debounce_sec = float(raw_window)
+    else:
+        debounce_sec = float(debounce_seconds)
+
+    try:
+        elapsed = now_ts - float(last_val)
+    except ValueError:
+        return True
+
+    if elapsed < debounce_sec:
+        logger.info(
+            "Startup notification suppressed (debounced within 900s)",
+            elapsed_s=elapsed,
+        )
+        return False
+    return True
+
+
 async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> int:
     import asyncio
 
@@ -376,11 +427,22 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
     register_handlers(client)
 
     from src.erp.sync import run_erp_sync
-    from src.telemetry.emitter import emitter
     from src.utils.deduplication import deduplicator
 
-    emitter.start()
     deduplicator.prune_expired()
+    background_tasks: set[asyncio.Task[object]] = set()
+
+    def _track_task(task: asyncio.Task[object]) -> None:
+        background_tasks.add(task)
+
+        def _done(t: asyncio.Task[object]) -> None:
+            background_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.warning("Background task failed", error=str(exc))
+
+        task.add_done_callback(_done)
 
     jobs = [
         asyncio.create_task(supervise("briefing", run_briefing, stop_event)),
@@ -415,26 +477,7 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
                     from src.utils.deduplication import deduplicator
 
                     now_ts = clock.now_ist().timestamp()
-                    last_notify = deduplicator.meta_get("last_startup_notify_ts")
-                    should_notify = True
-                    if last_notify:
-                        try:
-                            debounce_window = getattr(settings, "startup_debounce_seconds", 900)
-                            if not isinstance(debounce_window, (int, float)) or hasattr(
-                                debounce_window, "assert_called"
-                            ):
-                                debounce_sec = 900.0
-                            else:
-                                debounce_sec = float(debounce_window)
-
-                            if now_ts - float(last_notify) < debounce_sec:
-                                should_notify = False
-                                logger.info(
-                                    "Startup notification suppressed (debounced within 900s)",
-                                    elapsed_s=now_ts - float(last_notify),
-                                )
-                        except ValueError:
-                            pass
+                    should_notify = should_send_startup_notify(now_ts)
 
                     loaded_tt = load_timetable()
                     tt_status = (
@@ -459,7 +502,7 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
                             logger.warning("Failed to send startup notification", error=str(err))
                     startup_sent = True
 
-                asyncio.create_task(catch_up_chats(client))
+                _track_task(asyncio.create_task(catch_up_chats(client)))
                 backoff = BACKOFF_START
                 logger.info("ChatLens PA Bot is live and listening for events")
 
@@ -515,7 +558,10 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
         return 0
     finally:
         stop_event.set()
-        await emitter.stop()
+        for t in list(background_tasks):
+            t.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)

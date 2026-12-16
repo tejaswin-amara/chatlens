@@ -11,9 +11,12 @@ from __future__ import annotations
 import enum
 import hashlib
 import hmac
+import os
+import secrets
 import time
 from dataclasses import dataclass
 
+from src.config import settings
 from src.governance.guards import UntrustedInput
 
 
@@ -50,18 +53,37 @@ class PolicyEvaluationResult:
 class PolicyEngine:
     """Enforces execution safety gates before dispatching to external APIs."""
 
-    SECRET_SALT = b"spark-governance-v1"
+    _ephemeral_secret: bytes | None = None
+
+    @classmethod
+    def _get_secret_key(cls) -> bytes:
+        """Derive HMAC key from runtime secret material (never hardcoded in Git)."""
+        env_secret = os.getenv("SPARK_HMAC_SECRET", "").strip()
+        if env_secret:
+            return hashlib.sha256(env_secret.encode("utf-8")).digest()
+        bot_tok = settings.bot_token.get_secret_value() if settings.bot_token else ""
+        if bot_tok:
+            return hashlib.sha256(f"spark-hmac:{bot_tok}".encode()).digest()
+        if cls._ephemeral_secret is None:
+            cls._ephemeral_secret = secrets.token_bytes(32)
+        return cls._ephemeral_secret
 
     @classmethod
     def generate_state_token(cls, event_data: str, timestamp: float) -> str:
         """Create a cryptographic HMAC-SHA256 signature validating action integrity."""
         message = f"{event_data}:{timestamp}".encode()
-        return hmac.new(cls.SECRET_SALT, message, hashlib.sha256).hexdigest()
+        return hmac.new(cls._get_secret_key(), message, hashlib.sha256).hexdigest()
 
     @classmethod
-    def verify_state_token(cls, event_data: str, timestamp: float, token: str) -> bool:
+    def verify_state_token(
+        cls, event_data: str, timestamp: float, token: str, *, allow_short: bool = False
+    ) -> bool:
         """Verify HMAC-SHA256 signature against event payload."""
+        if not token:
+            return False
         expected = cls.generate_state_token(event_data, timestamp)
+        if allow_short and len(token) == 32:
+            return hmac.compare_digest(expected[:32], token)
         return hmac.compare_digest(expected, token)
 
     @classmethod

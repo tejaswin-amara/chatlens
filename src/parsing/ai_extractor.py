@@ -1,6 +1,5 @@
 """Tier-2 Multimodal Gemini AI Extractor for unstructured text, voice, and circular media."""
 
-import re
 from datetime import datetime
 
 from google import genai
@@ -10,19 +9,33 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 from src.config import settings
 from src.parsing.schemas import ExtractedAcademicEvent
 from src.utils import clock
+from src.utils.deduplication import deduplicator
 from src.utils.logging import get_logger
-from src.utils.redaction import redact_pii
+from src.utils.redaction import (
+    AADHAAR_RE,
+    MYNUMBER_RE,
+    RRN_RE,
+    apply_redaction_rules,
+    redact_pii,
+)
 
 logger = get_logger(__name__)
+
+_FORBIDDEN_ID_RULES = (
+    (RRN_RE, "[RRN Redacted]"),
+    (AADHAAR_RE, "[Aadhaar Redacted]"),
+    (MYNUMBER_RE, "[MyNumber Redacted]"),
+)
 
 SYSTEM_INSTRUCTION = (
     "You are an expert PA parsing university notices for student groups (S-10/S-11).\n"
     "Extract actionable academic events into the requested JSON schema.\n"
     "Identify:\n"
     "- Intent: ROOM_OVERRIDE, HOLIDAY, CLASS_CANCELLED, EXAM_DEADLINE, TASK, or UNKNOWN.\n"
-    "- Course name and code: use exactly one of DSA=25CS2103E, OSSP=25CS2104E, "
-    "ML=25SC2107E, ESD=25EC2206E, DBSE=25CS1302E, JAPANESE=25FL2112E; null if none.\n"
-    "- Room: (e.g. H-005, HC-15C, H-301A, H107A, H006)\n"
+    "- Course name and code: use exactly one of DLAC=25CS3112E, CIS=25CS2206E, "
+    "CNNP=25CS2208E, GENAI=25CS2207E, GLBC=25UC0037, ISDG=25UC0032E, "
+    "KABBADI=25SP2108E; null if none.\n"
+    "- Room: (e.g. H-005, HC-15C, HC-15D, H107A, H006)\n"
     "- Target date: (ISO YYYY-MM-DD format). Resolve relative "
     "dates against the IST reference date.\n"
     "- Period: (e.g. P3-P4, Period 1, 10:00 AM - 11:40 AM)\n"
@@ -38,47 +51,14 @@ class AIExtractor:
         self._client: genai.Client | None = None
         if self.api_key:
             self._client = genai.Client(api_key=self.api_key)
-        self._init_db()
-
-    def _init_db(self) -> None:
-        from src.utils.db import get_connection
-
-        with get_connection() as conn:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS llm_budget (
-                    day TEXT PRIMARY KEY,
-                    calls INTEGER
-                )
-            """)
 
     def _check_budget(self) -> bool:
         today = clock.today_ist().strftime("%Y-%m-%d")
-        from src.utils.db import get_connection
-
-        with get_connection() as conn:
-            cursor = conn.execute("SELECT calls FROM llm_budget WHERE day = ?", (today,))
-            row = cursor.fetchone()
-            if row and row[0] >= settings.gemini_daily_budget:
-                return False
-            conn.execute(
-                "INSERT INTO llm_budget (day, calls) VALUES (?, 1) "
-                "ON CONFLICT(day) DO UPDATE SET calls = calls + 1",
-                (today,),
-            )
-        return True
+        return deduplicator.check_and_increment_llm_budget(today, settings.gemini_daily_budget)
 
     def _redact_pii(self, text: str) -> str:
-        # Forbidden ID Zero-Disclosure
-        text = re.sub(r"\b\d{6}[ -]?[1-8]\d{6}\b", "[RRN Redacted]", text)
-        text = re.sub(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b", "[Aadhaar Redacted]", text)
-        text = re.sub(r"\b\d{4}[ -]?\d{4}[ -]?\d{4}\b", "[MyNumber Redacted]", text)
-        # Deterministic PII redaction conforming to [R-BAN-4]
-        text = redact_pii(text)
-        # Redact emails and URLs
-        text = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", "[EMAIL]", text)
-        text = re.sub(r"https?://\S+", "[URL]", text)
-        return text
+        # Forbidden ID Zero-Disclosure + unified PII/secret/email/URL redaction [R-BAN-4]
+        return redact_pii(apply_redaction_rules(text, _FORBIDDEN_ID_RULES))
 
     def _get_client(self) -> genai.Client:
         if not self._client:

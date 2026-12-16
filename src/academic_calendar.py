@@ -34,13 +34,9 @@ def load_calendar(path: str | Path | None = None) -> AcademicCalendar | None:
         except Exception:
             target_path = Path("data/academic_calendar_2026_27.toml")
         if not target_path.exists():
-            for alt in (
-                Path("data/academic_calendar_2026_27.toml"),
-                Path("data/calendar_2026_27.toml"),
-            ):
-                if alt.exists():
-                    target_path = alt
-                    break
+            alt = Path("data/academic_calendar_2026_27.toml")
+            if alt.exists():
+                target_path = alt
     else:
         target_path = Path(path)
 

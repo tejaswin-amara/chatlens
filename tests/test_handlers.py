@@ -869,13 +869,37 @@ async def test_extract_media_enabled_downloads_and_calls_ai():
     mock_voice_msg.photo = False
     mock_voice_msg.document = None
 
-    with patch("src.ingestion.handlers.ai_extractor") as mock_ai:
+    with patch("src.ingestion.handlers.ai_extractor", autospec=True) as mock_ai:
         mock_ai.extract_from_voice.return_value = MagicMock(intent="ROOM_OVERRIDE")
         event, source = await extract(mock_client, mock_voice_msg)
         assert event is not None
         assert source == "gemini"
         mock_client.download_media.assert_called_once()
-        mock_ai.extract_from_voice.assert_called_once()
+        mock_ai.extract_from_voice.assert_called_once_with(
+            b"fake_voice_data",
+            mime_type="audio/ogg",
+            message_date=None,
+        )
+
+    # Also verify photo extraction passes keyword args matching extract_from_media signature
+    mock_photo_msg = MagicMock()
+    mock_photo_msg.text = None
+    mock_photo_msg.date = None
+    mock_photo_msg.voice = False
+    mock_photo_msg.photo = True
+    mock_photo_msg.document = None
+    mock_client.download_media = AsyncMock(return_value=b"fake_img_data")
+
+    with patch("src.ingestion.handlers.ai_extractor", autospec=True) as mock_ai:
+        mock_ai.extract_from_media.return_value = MagicMock(intent="ROOM_OVERRIDE")
+        event, source = await extract(mock_client, mock_photo_msg)
+        assert event is not None
+        assert source == "gemini"
+        mock_ai.extract_from_media.assert_called_once_with(
+            b"fake_img_data",
+            mime_type="image/jpeg",
+            message_date=None,
+        )
 
 
 @pytest.mark.asyncio
@@ -929,3 +953,82 @@ async def test_natural_language_rag_answering_without_slash_commands():
         mock_edit.assert_called_once_with(999, mock_answer)
         edited_text = mock_edit.call_args[0][1]
         assert "[Doc: exam_schedule_T05.pdf]" in edited_text
+
+
+@pytest.mark.asyncio
+async def test_process_message_signed_callback_and_audit_verdict_linkage(monkeypatch):
+    from datetime import datetime
+    from unittest.mock import AsyncMock
+
+    from src.config import settings
+    from src.governance.audit import audit_logger
+    from src.governance.policy_engine import PolicyVerdict
+    from src.ingestion.handlers import handle_bot_callback, process_message
+    from src.utils import clock
+    from src.utils.deduplication import deduplicator
+
+    monkeypatch.setattr(settings, "spark_mode", "confirm")
+    monkeypatch.setattr(settings, "owner_chat_id", 12345)
+    monkeypatch.setattr(
+        settings, "bot_token", MagicMock(get_secret_value=lambda: "bot123:test_secret")
+    )
+    monkeypatch.setattr(settings, "spark_timetable", "data/timetable_T05.toml")
+
+    msg = MagicMock()
+    msg.id = 777
+    msg.text = "DLAC shifted to H-106 on 2026-11-09 P5 +91 9876543210"
+    msg.date = datetime(2026, 11, 9, 5, 0, tzinfo=clock.IST)
+    msg.voice = False
+    msg.photo = False
+    msg.document = None
+    msg.sender_id = 555
+
+    with (
+        patch("src.notify.bot.bot.send") as mock_send,
+        patch("src.notify.bot.bot.answer_callback"),
+        patch("src.notify.bot.bot.edit"),
+        patch("src.workspace.sheets_logger.sheets_logger.append_audit_log"),
+        patch("src.ingestion.handlers.apply_event", new_callable=AsyncMock) as mock_apply,
+    ):
+        mock_apply.return_value = ("SUCCESS", ["Calendar Patched"])
+        mock_client = MagicMock()
+        await process_message(mock_client, -1001234, msg)
+
+        # Outbox & chat_messages must store PII-redacted text
+        outbox = deduplicator.list_outbox_events(limit=5, unprocessed_only=False)
+        assert outbox
+        assert "9876543210" not in outbox[0]["payload"]["text"]
+        assert "[PHONE_REDACTED]" in outbox[0]["payload"]["text"]
+
+        chats = deduplicator.list_recent_chat_notices(limit=5)
+        assert chats
+        assert "9876543210" not in chats[0]["text"]
+
+        # Buttons must be HMAC-signed 4-part tokens
+        buttons = mock_send.call_args.kwargs["buttons"]
+        cb_data = buttons[0]["callback_data"]
+        assert cb_data.startswith("ok:")
+        assert len(cb_data.split(":")) == 4
+
+        # Approving callback must update the real SHA-256 governance_audit row
+        await handle_bot_callback(
+            {"from": {"id": 12345}, "id": "cb_ok", "message": {"message_id": 99}, "data": cb_data}
+        )
+        records = audit_logger.get_audit_trail(limit=5, verdict=PolicyVerdict.ALLOWED.value)
+        assert len(records) == 1
+        assert len(records[0]["event_id"]) == 64
+        assert "Approved by human owner" in records[0]["details"]
+
+
+@pytest.mark.asyncio
+async def test_exam_command_uses_t05_calendar():
+    from src.config import settings
+    from src.ingestion.handlers import handle_bot_command
+
+    settings.owner_chat_id = 12345
+    with patch("src.notify.bot.bot.send") as mock_send:
+        await handle_bot_command({"chat": {"id": 12345}, "text": "/exam"})
+        mock_send.assert_called_once()
+        out = mock_send.call_args[0][0]
+        assert "Trimester 5 (T05)" in out
+        assert "Dr. Dinesh Kumar" not in out
