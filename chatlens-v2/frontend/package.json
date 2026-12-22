@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "npx --no-install vitest run"
+    "test": "npx --no-install vitest run",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "chart.js": "^4.5.1",
@@ -21,6 +22,8 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
+    "@axe-core/playwright": "^4.10.0",
+    "@playwright/test": "^1.52.0",
     "@types/node": "^26",
     "@types/react": "^19",
     "@types/react-dom": "^19",
@@ -35,6 +38,7 @@
     "baseline-browser-mapping": "^2.11.0",
     "browserslist": "^4.28.7",
     "minimatch": "^11.0.3",
+    "websocket-driver": ">=0.8.3",
     "zod": "^4.6.6"
   }
 }

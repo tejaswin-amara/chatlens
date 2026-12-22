@@ -1733,7 +1733,8 @@ async def catch_up_chats(client: TelegramClient, days: int = 7, full_rescan: boo
 
             for msg in msgs_to_process:
                 is_out = getattr(msg, "out", False)
-                txt = getattr(msg, "text", "") or ""
+                raw_txt = getattr(msg, "text", None)
+                txt = raw_txt if isinstance(raw_txt, str) else ""
                 if txt.strip() and not is_out:
                     m_date = getattr(msg, "date", None)
                     d_str = (

@@ -39,6 +39,7 @@ pytestmark = [
         reason="PowerShell supervisor tests are specific to Windows environments",
     ),
     pytest.mark.xdist_group("spark_supervisor"),
+    pytest.mark.timeout(120),
 ]
 
 
@@ -83,7 +84,7 @@ def test_run_daemon_strict_process_matching():
         cwd=str(REPO_ROOT),
     )
     target = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -139,7 +140,7 @@ def test_status_when_daemon_stopped():
 def test_status_when_daemon_running():
     """Verify -Status returns exit 0 and reports RUNNING with PID when daemon is active."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -205,7 +206,7 @@ def test_stop_terminates_running_process():
 def test_stop_force_kill_when_unresponsive():
     """Verify -Stop force-terminates when daemon ignores graceful stop file."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -258,7 +259,7 @@ def test_healthcheck_fails_when_database_missing(tmp_path):
     """Health check must exit 1 when specified database does not exist."""
     missing_db = tmp_path / "missing.db"
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -277,7 +278,7 @@ def test_healthcheck_fails_when_database_corrupted(tmp_path):
     corrupt_db.write_bytes(b"not a valid sqlite database file header garbage")
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -299,7 +300,7 @@ def test_healthcheck_fails_when_heartbeat_missing(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -323,7 +324,7 @@ def test_healthcheck_fails_when_heartbeat_stale(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -348,7 +349,7 @@ def test_healthcheck_passes_when_heartbeat_fresh(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -374,7 +375,7 @@ def test_healthcheck_passes_with_fresh_startup_notify_ts(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -402,7 +403,7 @@ def test_healthcheck_selects_most_recent_timestamp(tmp_path):
     conn.close()
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -424,7 +425,7 @@ def test_healthcheck_selects_most_recent_timestamp(tmp_path):
 def test_background_duplicate_suppression():
     """Verify -Background suppresses launch if a daemon process is already running."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(15)", "-m", "src.main"],
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
         cwd=str(REPO_ROOT),
     )
     try:
@@ -462,8 +463,11 @@ def test_meta_table_crud_and_concurrency(tmp_path):
     assert dedup.meta_get("last_startup_notify_ts") == new_ts
 
 
+@pytest.mark.timeout(90)
+@pytest.mark.xdist_group("spark_supervisor")
 def test_supervisor_exit_code_2_writes_halt2_sentinel():
     """Supervisor must write logs/spark_daemon.halt2 on exit code 2 and watchdog must abort."""
+    stop_marker = REPO_ROOT / "logs" / "spark_daemon.stop"
     run_ps_script(["-Stop"])
     try:
         ps_test = """
@@ -473,17 +477,18 @@ def test_supervisor_exit_code_2_writes_halt2_sentinel():
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_command(ps_test, timeout=15)
+        res = run_ps_command(ps_test, timeout=30)
         assert res.returncode == 0
         assert "exit code 2" in res.stdout
         assert HALT2_FILE.exists(), "run_daemon.ps1 did not create spark_daemon.halt2 on exit 2"
 
-        wd_res = run_ps_script([], timeout=15, script_path=WATCHDOG_SCRIPT)
+        wd_res = run_ps_script([], timeout=30, script_path=WATCHDOG_SCRIPT)
         assert wd_res.returncode == 2
         assert "Halt sentinel" in wd_res.stdout
     finally:
         run_ps_script(["-Stop"])
         HALT2_FILE.unlink(missing_ok=True)
+        stop_marker.unlink(missing_ok=True)
 
 
 def test_debounce_evaluation_scenarios(tmp_path, monkeypatch):

@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 from pydantic import SecretStr
 
 from src.config import settings
@@ -244,30 +245,23 @@ def test_empirical_erp_session_expiration_markers():
 
 
 @pytest.mark.asyncio
+@respx.mock
 async def test_empirical_erp_session_expiry_triggers_ocr_reauth():
     client = KLUERPClient(username="test_user", password="test_password")
 
-    req = httpx.Request("GET", "https://newerp.kluniversity.in/target")
-    expired_res = httpx.Response(401, request=req, text="Unauthorized")
-    success_res = httpx.Response(200, request=req, text='<div id="content">Student Data</div>')
+    target_url = "https://newerp.kluniversity.in/target"
+    route = respx.get(target_url).mock(
+        side_effect=[
+            httpx.Response(401, text="Unauthorized"),
+            httpx.Response(200, text='<div id="content">Student Data</div>'),
+        ]
+    )
 
-    call_count = 0
-
-    async def mock_transport_send(request: httpx.Request, *args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return expired_res
-        return success_res
-
-    transport = httpx.MockTransport(mock_transport_send)
-    with patch.object(
-        client, "_get_http_client", side_effect=lambda: httpx.AsyncClient(transport=transport)
-    ):
-        with patch.object(client, "login", new_callable=AsyncMock, return_value=True) as mock_login:
-            content = await client.fetch_page("https://newerp.kluniversity.in/target")
-            assert mock_login.called, "Session expiry did not trigger login()"
-            assert content == '<div id="content">Student Data</div>'
+    with patch.object(client, "login", new_callable=AsyncMock, return_value=True) as mock_login:
+        content = await client.fetch_page(target_url)
+        assert mock_login.called, "Session expiry did not trigger login()"
+        assert route.call_count == 2
+        assert content == '<div id="content">Student Data</div>'
 
 
 @pytest.mark.asyncio

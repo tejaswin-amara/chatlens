@@ -26,8 +26,10 @@ test-fast:
 	uv run pytest -q -n auto -W error::RuntimeWarning
 
 security:
-	gitleaks git --redact --no-banner
-	osv-scanner -r .
+	uv run python -m pip_audit --local
+	uv run python -m detect_secrets scan --baseline .secrets.baseline
+	@if command -v gitleaks >/dev/null 2>&1; then gitleaks git --redact --no-banner; fi
+	@if command -v osv-scanner >/dev/null 2>&1; then osv-scanner -r .; fi
 
 frontend-check:
 	cd chatlens-v2/frontend && npm test -- --run && npm run lint && npx tsc --noEmit && npm run build

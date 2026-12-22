@@ -5,9 +5,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 from src.config import settings
-from src.erp.client import KLUERPClient
+from src.erp.client import MARKS_URL, KLUERPClient
 from src.timetable import Meta, Slot, Timetable, validate
 from src.workspace.auth import GoogleWorkspaceAuth
 from src.workspace.sheets_logger import SheetsLogger
@@ -130,43 +131,34 @@ def test_erp_client_status_codes_session_expired():
 
 
 @pytest.mark.asyncio
+@respx.mock
 async def test_erp_client_fetch_page_session_recovery():
     """Verify fetch_page recovers transparently when session expires."""
     client = KLUERPClient(username="test_user", password="test_password")
+    target_url = "https://newerp.kluniversity.in/target"
 
-    req = httpx.Request("GET", "https://newerp.kluniversity.in/target")
-    expired_res = httpx.Response(
-        200,
-        request=req,
-        text='<form id="login-form"><input id="loginform-username"/></form>',
+    route = respx.get(target_url).mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                text='<form id="login-form"><input id="loginform-username"/></form>',
+            ),
+            httpx.Response(
+                200,
+                text='<div id="target-content">Verified Content</div>',
+            ),
+        ]
     )
-    success_res = httpx.Response(
-        200,
-        request=req,
-        text='<div id="target-content">Verified Content</div>',
-    )
 
-    call_count = 0
-
-    async def mock_send(request: httpx.Request, *args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return expired_res
-        return success_res
-
-    transport = httpx.MockTransport(mock_send)
-
-    with patch.object(
-        client, "_get_http_client", side_effect=lambda: httpx.AsyncClient(transport=transport)
-    ):
-        with patch.object(client, "login", new_callable=AsyncMock, return_value=True) as mock_login:
-            content = await client.fetch_page("https://newerp.kluniversity.in/target")
-            assert mock_login.called
-            assert content == '<div id="target-content">Verified Content</div>'
+    with patch.object(client, "login", new_callable=AsyncMock, return_value=True) as mock_login:
+        content = await client.fetch_page(target_url)
+        assert mock_login.called
+        assert route.call_count == 2
+        assert content == '<div id="target-content">Verified Content</div>'
 
 
 @pytest.mark.asyncio
+@respx.mock
 async def test_erp_client_get_marks_session_recovery(tmp_path, monkeypatch):
     """Verify get_marks transparently recovers when POST returns expired session."""
     db_file = str(tmp_path / "test_spark.db")
@@ -186,45 +178,26 @@ async def test_erp_client_get_marks_session_recovery(tmp_path, monkeypatch):
     </table>
     </body></html>
     """
-    expired_res = httpx.Response(
-        401,
-        request=httpx.Request("POST", "https://newerp.kluniversity.in/marks"),
-        text="Unauthorized",
+    route = respx.post(MARKS_URL).mock(
+        side_effect=[
+            httpx.Response(401, text="Unauthorized"),
+            httpx.Response(200, text=marks_html),
+        ]
     )
-    success_res = httpx.Response(
-        200,
-        request=httpx.Request("POST", "https://newerp.kluniversity.in/marks"),
-        text=marks_html,
-    )
-
-    call_count = 0
-
-    async def mock_send(request: httpx.Request, *args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        if call_count == 1:
-            return expired_res
-        return success_res
-
-    transport = httpx.MockTransport(mock_send)
 
     with patch.object(
-        client, "_get_http_client", side_effect=lambda: httpx.AsyncClient(transport=transport)
+        client,
+        "fetch_page",
+        new_callable=AsyncMock,
+        return_value='<form name="_csrf" value="tok123"></form>',
     ):
-        with patch.object(
-            client,
-            "fetch_page",
-            new_callable=AsyncMock,
-            return_value='<form name="_csrf" value="tok123"></form>',
-        ):
-            with patch.object(
-                client, "login", new_callable=AsyncMock, return_value=True
-            ) as mock_login:
-                records = await client.get_marks("29", "1")
-                assert mock_login.called
-                assert len(records) >= 1
-                assert records[0]["course_code"] == "25CS2103E"
-                assert records[0]["secured_marks"] == 42.0
+        with patch.object(client, "login", new_callable=AsyncMock, return_value=True) as mock_login:
+            records = await client.get_marks("29", "1")
+            assert mock_login.called
+            assert route.call_count == 2
+            assert len(records) >= 1
+            assert records[0]["course_code"] == "25CS2103E"
+            assert records[0]["secured_marks"] == 42.0
 
 
 @pytest.mark.asyncio
@@ -333,20 +306,19 @@ def test_timetable_room_normalization():
 
 
 @pytest.mark.asyncio
+@respx.mock
 async def test_erp_client_download_fee_receipt():
     client = KLUERPClient(username="test_user", password="test_password")
 
     pdf_bytes = b"%PDF-1.4 mock fee receipt data"
+    url = (
+        f"{client.base_url}/index.php?r=feepayments%2Fstudentfeeorderdetailsinfo"
+        "%2Fdownloadreceipt&id=ORD-2026-9912"
+    )
+    respx.get(url).mock(return_value=httpx.Response(200, content=pdf_bytes))
 
-    async def mock_send(request: httpx.Request, *args, **kwargs):
-        return httpx.Response(200, request=request, content=pdf_bytes)
-
-    transport = httpx.MockTransport(mock_send)
-    with patch.object(
-        client, "_get_http_client", side_effect=lambda: httpx.AsyncClient(transport=transport)
-    ):
-        data = await client.download_fee_receipt("ORD-2026-9912")
-        assert data == pdf_bytes
+    data = await client.download_fee_receipt("ORD-2026-9912")
+    assert data == pdf_bytes
 
 
 @pytest.mark.asyncio

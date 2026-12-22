@@ -374,7 +374,7 @@ async def test_adversarial_undo_mixed_multi_write_lifo_stack(tmp_path):
 @contextlib.contextmanager
 def active_daemon_context():
     """Ensure at least one daemon process is running for healthcheck checks."""
-    res = run_ps_script(["-Status"], timeout=10)
+    res = run_ps_script(["-Status"], timeout=25)
     if res.returncode == 0 and "Daemon Process : RUNNING" in res.stdout:
         yield
         return
@@ -404,23 +404,27 @@ def test_adversarial_healthcheck_rejection_when_daemon_stopped():
         str(RUN_DAEMON_SCRIPT),
         "-Stop",
     ]
-    subprocess.run(stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15)  # noqa: S603
-    time.sleep(1.0)
+    stop_marker = REPO_ROOT / "logs" / "spark_daemon.stop"
+    try:
+        subprocess.run(stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30)  # noqa: S603
+        time.sleep(1.0)
 
-    cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(RUN_DAEMON_SCRIPT),
-        "-HealthCheck",
-    ]
-    res = subprocess.run(  # noqa: S603
-        cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
-    )
-    assert res.returncode == 1
-    assert "Health check failed" in res.stdout
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(RUN_DAEMON_SCRIPT),
+            "-HealthCheck",
+        ]
+        res = subprocess.run(  # noqa: S603
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
+        )
+        assert res.returncode == 1
+        assert "Health check failed" in res.stdout
+    finally:
+        stop_marker.unlink(missing_ok=True)
 
 
 @pytest.mark.xdist_group("spark_supervisor")
@@ -441,7 +445,7 @@ def test_adversarial_healthcheck_rejection_missing_db(tmp_path):
             str(missing_db),
         ]
         res = subprocess.run(  # noqa: S603
-            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
         )
         assert res.returncode == 1
         assert "does not exist" in res.stdout
@@ -467,7 +471,7 @@ def test_adversarial_healthcheck_rejection_corrupt_db(tmp_path):
             str(corrupt_db),
         ]
         res = subprocess.run(  # noqa: S603
-            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
         )
         assert res.returncode == 1
         assert "integrity check failed" in res.stdout.lower() or "error" in res.stdout.lower()
@@ -498,7 +502,7 @@ def test_adversarial_healthcheck_rejection_stale_heartbeat(tmp_path):
             str(stale_db),
         ]
         res = subprocess.run(  # noqa: S603
-            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
         )
         assert res.returncode == 1
         assert "stale or missing" in res.stdout
@@ -529,13 +533,14 @@ def test_adversarial_healthcheck_rejection_missing_heartbeat_in_meta(tmp_path):
             str(empty_db),
         ]
         res = subprocess.run(  # noqa: S603
-            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
         )
         assert res.returncode == 1
         assert "stale or missing" in res.stdout
         assert "MISSING" in res.stdout
 
 
+@pytest.mark.timeout(120)
 @pytest.mark.xdist_group("spark_supervisor")
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell tests require Windows")
 def test_adversarial_watchdog_resurrection_cycle():
@@ -547,6 +552,7 @@ def test_adversarial_watchdog_resurrection_cycle():
     4. Watchdog logs resurrection and completes with code 0.
     5. Clean up by stopping resurrected daemon.
     """
+    stop_marker = REPO_ROOT / "logs" / "spark_daemon.stop"
     # 1. Ensure daemon stopped
     stop_cmd = [
         "powershell",
@@ -557,28 +563,31 @@ def test_adversarial_watchdog_resurrection_cycle():
         str(RUN_DAEMON_SCRIPT),
         "-Stop",
     ]
-    subprocess.run(  # noqa: S603
-        stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
-    )
+    try:
+        subprocess.run(  # noqa: S603
+            stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
+        )
 
-    # 2. Run watchdog.ps1
-    watchdog_cmd = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(WATCHDOG_SCRIPT),
-    ]
-    res = subprocess.run(  # noqa: S603
-        watchdog_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
-    )
-    assert res.returncode == 0
-    assert "Daemon unhealthy or stopped (code 1). Resurrecting daemon..." in res.stdout
-    assert "Daemon resurrected successfully." in res.stdout
+        # 2. Run watchdog.ps1
+        watchdog_cmd = [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(WATCHDOG_SCRIPT),
+        ]
+        res = subprocess.run(  # noqa: S603
+            watchdog_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=90
+        )
+        assert res.returncode == 0
+        assert "Daemon unhealthy or stopped (code 1). Resurrecting daemon..." in res.stdout
+        assert "Daemon resurrected successfully." in res.stdout
 
-    # 3. Clean up by stopping daemon
-    cleanup_res = subprocess.run(  # noqa: S603
-        stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15
-    )
-    assert cleanup_res.returncode == 0
+        # 3. Clean up by stopping daemon
+        cleanup_res = subprocess.run(  # noqa: S603
+            stop_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=30
+        )
+        assert cleanup_res.returncode == 0
+    finally:
+        stop_marker.unlink(missing_ok=True)

@@ -397,16 +397,30 @@ class TestSecretMaskingIntegrity:
             re.compile(r"AIzaSy[0-9A-Za-z_-]{33}"),
             re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
         ]
+        skip_dirs = {
+            ".venv",
+            ".git",
+            "node_modules",
+            ".next",
+            "out",
+            "playwright-report",
+            "test-results",
+            "graphify-out",
+            "__pycache__",
+        }
+        target_exts = {".py", ".yaml", ".yml", ".toml", ".json"}
 
         scanned_count = 0
-        for ext in ["*.py", "*.yaml", "*.yml", "*.toml", "*.json"]:
-            for f in PROJECT_ROOT.glob(f"**/{ext}"):
-                if ".venv" in f.parts or ".git" in f.parts or "node_modules" in f.parts:
+        for root, dirs, files in os.walk(PROJECT_ROOT):
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            for fname in files:
+                fpath = Path(root) / fname
+                if fpath.suffix not in target_exts:
                     continue
-                text = f.read_text(encoding="utf-8", errors="ignore")
+                text = fpath.read_text(encoding="utf-8", errors="ignore")
                 for pat in secret_regexes:
                     match = pat.search(text)
-                    assert not match, f"Potential secret matched in {f}: {match.group(0)}"
+                    assert not match, f"Potential secret matched in {fpath}: {match.group(0)}"
                 scanned_count += 1
         assert scanned_count > 10
 

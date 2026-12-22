@@ -183,6 +183,11 @@ jobs:
       - name: Build Next.js export
         run: npm run build
 
+      - name: Install Playwright Chromium and run WCAG/E2E checks
+        run: |
+          npx playwright install chromium --with-deps
+          npm run test:e2e
+
   security:
     name: Secret & Supply-Chain Scan
     runs-on: ubuntu-latest

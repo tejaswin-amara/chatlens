@@ -30,10 +30,13 @@ def test_governance_star_import_and_all() -> None:
         assert hasattr(gov, sym)
 
 
-def test_default_erp_username_empty_and_no_hardcoded_hmac() -> None:
+def test_default_erp_username_empty_and_no_hardcoded_hmac(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """P0-05 & P0-02: Default erp_username is empty; PolicyEngine has no hardcoded SECRET_SALT."""
     from src.governance.policy_engine import PolicyEngine
 
+    monkeypatch.delenv("ERP_USERNAME", raising=False)
     s = Settings(_env_file=None)
     assert s.erp_username == ""
     assert not hasattr(PolicyEngine, "SECRET_SALT")

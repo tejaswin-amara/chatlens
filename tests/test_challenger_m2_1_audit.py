@@ -95,19 +95,36 @@ class TestContainerPinningAndSupplyChain:
 
     def test_ci_workflow_pins_actions_and_checksums(self) -> None:
         """Verify .github/workflows/ci.yml pins actions to 40-hex SHAs and verifies tarballs."""
-        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-        content = ci_path.read_text(encoding="utf-8")
+        import yaml
 
-        uses_refs = re.findall(r"uses:\s*([^\s#]+)", content)
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        workflow = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+        jobs = workflow.get("jobs", {})
+        assert jobs, "Expected jobs in .github/workflows/ci.yml"
+
+        uses_refs: list[str] = []
+        run_scripts: list[str] = []
+        for job in jobs.values():
+            for step in job.get("steps", []):
+                if "uses" in step:
+                    uses_refs.append(step["uses"])
+                if "run" in step:
+                    run_scripts.append(step["run"])
+
         assert uses_refs, "Expected GitHub Actions uses: declarations in ci.yml"
         for ref in uses_refs:
             assert "@" in ref, f"Missing version/SHA in uses: {ref}"
             sha = ref.split("@", 1)[1]
             assert re.fullmatch(r"[0-9a-f]{40}", sha), f"Action not pinned to 40-char SHA: {ref}"
 
-        assert "raw.githubusercontent.com/rhysd/actionlint/main" not in content
-        assert "sha256sum -c" in content
-        assert "zizmor==" in content
+        security_runs = "\n".join(
+            step.get("run", "")
+            for step in jobs.get("security", {}).get("steps", [])
+            if "run" in step
+        )
+        assert "raw.githubusercontent.com/rhysd/actionlint/main" not in security_runs
+        assert "sha256sum -c" in security_runs
+        assert "zizmor==" in security_runs
 
 
 class TestInvariantsPreservation:

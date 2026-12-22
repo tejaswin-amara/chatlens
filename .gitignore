@@ -74,3 +74,8 @@ secrets/
 
 # Graphify output is reproducible local tooling data, not source code.
 graphify-out/
+
+# Ephemeral test caches & browser reports
+.hypothesis/
+playwright-report/
+test-results/

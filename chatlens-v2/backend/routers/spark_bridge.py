@@ -156,11 +156,12 @@ def _read_spark_status_sync() -> dict[str, Any]:
         cur = conn.cursor()
 
         pending_rows = []
-        for col in ("created", "ts"):
+        for query_sql in (
+            "SELECT id, created, status, event_json FROM pending ORDER BY id DESC LIMIT 10;",
+            "SELECT id, ts, status, event_json FROM pending ORDER BY id DESC LIMIT 10;",
+        ):
             try:
-                cur.execute(
-                    f"SELECT id, {col}, status, event_json FROM pending ORDER BY id DESC LIMIT 10;"
-                )
+                cur.execute(query_sql)
                 for r in cur.fetchall():
                     pending_rows.append({"id": r[0], "ts": r[1], "status": r[2], "event": r[3]})
                 break

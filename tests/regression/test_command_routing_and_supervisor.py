@@ -26,6 +26,9 @@ from tests.helpers import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "run_daemon.ps1"
 PID_FILE = REPO_ROOT / "logs" / "spark_daemon.pid"
+STOP_FILE = REPO_ROOT / "logs" / "spark_daemon.stop"
+
+pytestmark = pytest.mark.timeout(120)
 
 
 # ==============================================================================
@@ -260,14 +263,14 @@ def clean_daemon_environment():
     """Ensure clean daemon process state before and after supervisor tests."""
     if sys.platform == "win32":
         run_ps_script(["-Stop"])
-        if PID_FILE.exists():
-            PID_FILE.unlink(missing_ok=True)
+        PID_FILE.unlink(missing_ok=True)
+        STOP_FILE.unlink(missing_ok=True)
         time.sleep(0.5)
     yield
     if sys.platform == "win32":
         run_ps_script(["-Stop"])
-        if PID_FILE.exists():
-            PID_FILE.unlink(missing_ok=True)
+        PID_FILE.unlink(missing_ok=True)
+        STOP_FILE.unlink(missing_ok=True)
         time.sleep(0.5)
 
 

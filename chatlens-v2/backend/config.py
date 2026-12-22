@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
-load_dotenv()
+if not (os.getenv("PYTEST_CURRENT_TEST") or os.getenv("TESTING") == "1"):
+    load_dotenv()
 
 try:
     from google import genai as _genai
@@ -114,3 +115,61 @@ def spark_connect(db_path: str | None = None, *, readonly: bool = True) -> sqlit
         conn = sqlite3.connect(resolved, timeout=5.0)
     conn.execute("PRAGMA busy_timeout=5000;")
     return conn
+
+
+def _scrub_sentry_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_pii(val)
+    if isinstance(val, dict):
+        return {k: _scrub_sentry_value(v) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_scrub_sentry_value(item) for item in val]
+    return val
+
+
+def scrub_sentry_event(event: dict[str, Any], _hint: Any = None) -> dict[str, Any] | None:
+    """Scrub PII, secrets, raw message payloads, and auth headers before Sentry upload."""
+    if isinstance(event.get("logentry"), dict) and "message" in event["logentry"]:
+        event["logentry"]["message"] = redact_pii(str(event["logentry"]["message"]))
+
+    exc_block = event.get("exception")
+    if isinstance(exc_block, dict) and isinstance(exc_block.get("values"), list):
+        for exc in exc_block["values"]:
+            if isinstance(exc, dict) and "value" in exc:
+                exc["value"] = redact_pii(str(exc["value"]))
+
+    if isinstance(event.get("extra"), dict):
+        for key in ("msg_text", "message_text", "sender_name", "chat_title"):
+            event["extra"].pop(key, None)
+        event["extra"] = _scrub_sentry_value(event["extra"])
+
+    req = event.get("request")
+    if isinstance(req, dict):
+        if isinstance(req.get("headers"), dict):
+            for hdr in list(req["headers"].keys()):
+                if hdr.lower() in {"authorization", "cookie", "set-cookie", "x-api-key"}:
+                    req["headers"][hdr] = "[Filtered]"
+        if "data" in req:
+            req["data"] = _scrub_sentry_value(req["data"])
+
+    return event
+
+
+def init_sentry() -> bool:
+    """Initialize Sentry SDK for ChatLens backend when SENTRY_DSN is configured."""
+    dsn = (os.getenv("SENTRY_DSN") or "").strip()
+    if not dsn:
+        return False
+    try:
+        import sentry_sdk
+    except ImportError:
+        return False
+
+    sentry_sdk.init(
+        dsn=dsn,
+        traces_sample_rate=0.1,
+        include_local_variables=False,
+        send_default_pii=False,
+        before_send=scrub_sentry_event,
+    )
+    return True

@@ -32,6 +32,13 @@ dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "pytest-xdist>=3.5.0",
+    "pytest-timeout>=2.3.0",
+    "pytest-socket>=0.7.0",
+    "respx>=0.22.0",
+    "hypothesis>=6.100.0,<6.135.0",
+    "polyfactory>=2.16.0",
+    "detect-secrets>=1.5.0",
+    "pip-audit>=2.7.0",
     "ruff>=0.3.0",
     "mypy>=1.8.0",
 ]
@@ -74,7 +81,7 @@ select = ["E", "F", "I", "W", "UP", "N", "B", "ASYNC", "S"]
 asyncio_mode = "auto"
 testpaths = ["tests", "chatlens-v2/backend/tests"]
 pythonpath = ["."]
-addopts = "-m 'not integration'"
+addopts = "-m 'not integration' --timeout=30 --disable-socket --allow-hosts=127.0.0.1,localhost"
 filterwarnings = [
     "ignore::DeprecationWarning:fastapi.testclient",
 ]

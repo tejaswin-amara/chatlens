@@ -9,6 +9,9 @@ const config = {
       "@": path.resolve(__dirname, "./src"),
     },
   },
+  test: {
+    include: ["src/__tests__/**/*.test.{ts,tsx}"],
+  },
 };
 
 export default config;

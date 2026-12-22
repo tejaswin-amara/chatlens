@@ -56,7 +56,11 @@ def sqlite_session_factory():
 
 def test_celery_worker_batch_wrapper():
     """Verify worker_batch returns None list when client is unavailable."""
-    assert worker_batch(["text 1", "text 2"]) == [None, None]
+    with (
+        patch.dict("os.environ", {"GEMINI_API_KEY": ""}, clear=False),
+        patch("celery_worker.config.GEMINI_API_KEY", ""),
+    ):
+        assert worker_batch(["text 1", "text 2"]) == [None, None]
 
 
 def test_reciprocal_rank_fusion_scoring():

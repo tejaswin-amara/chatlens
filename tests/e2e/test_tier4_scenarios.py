@@ -19,7 +19,7 @@ from unittest.mock import MagicMock, patch
 from tests.e2e.harness import (
     FRONTEND_OUT,
     E2EClient,
-    main,
+    celery_worker,
 )
 
 
@@ -104,7 +104,7 @@ def test_scenario_3_chat_upload_and_analysis_lifecycle(e2e_client: E2EClient) ->
         mock_task.id = task_uuid
         return mock_task
 
-    with patch.object(main.parse_file_task, "delay", side_effect=mock_delay):
+    with patch.object(celery_worker.parse_file_task, "delay", side_effect=mock_delay):
         # 1. Upload chat file
         upload_res = e2e_client.post("/api/upload/whatsapp", files=files)
         assert upload_res.status_code == 200
@@ -119,7 +119,7 @@ def test_scenario_3_chat_upload_and_analysis_lifecycle(e2e_client: E2EClient) ->
         mock_result.status = "SUCCESS"
         mock_result.result = {"status": "done", "count": 2}
 
-        with patch("main.celery.result.AsyncResult", return_value=mock_result):
+        with patch("celery.result.AsyncResult", return_value=mock_result):
             poll_res = e2e_client.get(f"/api/tasks/{task_uuid}")
             assert poll_res.status_code == 200
             poll_data = poll_res.json()

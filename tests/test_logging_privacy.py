@@ -117,3 +117,30 @@ def test_phone_number_scrubbing_formats():
     assert result["us_phone"] == "Call [PHONE] immediately"
     assert result["intl_phone"] == "Reach [PHONE] or [PHONE]"
     assert result["in_phone_split"] == "Emergency: [PHONE] or [PHONE]"
+
+
+def test_sentry_before_send_scrubs_secrets_and_raw_message_fields():
+    from src.utils.logging import _sentry_before_send
+
+    event = {
+        "logentry": {"message": "Failed for 2520090104 token bot12345678:ABCdef1234567890abcdef"},
+        "exception": {
+            "values": [{"value": "Key AIzaSyDummyKey1234567890123456789012 failed for a@b.com"}]
+        },
+        "extra": {
+            "msg_text": "Private student text",
+            "message_text": "Another raw body",
+            "sender_name": "Alice",
+            "chat_title": "Group",
+            "safe_id": 42,
+        },
+    }
+    scrubbed = _sentry_before_send(event, {})
+    assert scrubbed is not None
+    assert "2520090104" not in str(scrubbed)
+    assert "bot12345678" not in str(scrubbed)
+    assert "AIzaSyDummyKey" not in str(scrubbed)
+    assert "a@b.com" not in str(scrubbed)
+    for dropped in ("msg_text", "message_text", "sender_name", "chat_title"):
+        assert dropped not in scrubbed["extra"]
+    assert scrubbed["extra"]["safe_id"] == 42

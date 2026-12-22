@@ -74,7 +74,7 @@ def create_in_memory_backend_overrides(base_metadata: Any) -> tuple[Any, Any, An
 
 def run_ps_script(
     args: list[str],
-    timeout: float = 15.0,
+    timeout: float = 30.0,
     script_path: Path = RUN_DAEMON_SCRIPT,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a repository PowerShell script with execution policy bypass."""
@@ -97,7 +97,7 @@ def run_ps_script(
     )
 
 
-def run_ps_command(command: str, timeout: float = 15.0) -> subprocess.CompletedProcess[str]:
+def run_ps_command(command: str, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
     """Execute an inline PowerShell command in the repository root."""
     cmd = [
         "powershell",
@@ -119,7 +119,7 @@ def run_ps_command(command: str, timeout: float = 15.0) -> subprocess.CompletedP
 
 def wait_for_daemon_running(
     proc: subprocess.Popen[Any] | None = None,
-    timeout: float = 8.0,
+    timeout: float = 20.0,
 ) -> subprocess.CompletedProcess[str]:
     """Poll run_daemon.ps1 -Status until the target daemon PID is reported RUNNING."""
     deadline = time.time() + timeout

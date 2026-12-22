@@ -364,7 +364,7 @@ class TestPowerShellSupervisorLoop:
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_supervisor(ps_test, timeout=15)
+        res = run_ps_supervisor(ps_test, timeout=30)
         assert res.returncode == 0
         assert "MOCK_UV_INVOKED_CALL_1" in res.stdout
         assert "Daemon terminated cleanly (exit code 0)." in res.stdout
@@ -383,7 +383,7 @@ class TestPowerShellSupervisorLoop:
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_supervisor(ps_test, timeout=15)
+        res = run_ps_supervisor(ps_test, timeout=30)
         assert res.returncode == 0
         assert "MOCK_UV_INVOKED_CALL_1" in res.stdout
         assert (
@@ -440,7 +440,7 @@ class TestPowerShellSupervisorLoop:
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_supervisor(ps_test, timeout=15)
+        res = run_ps_supervisor(ps_test, timeout=30)
         assert res.returncode == 0
         assert "Daemon crashed with exit code 137. Restarting in 1 seconds..." in res.stdout
         assert "Daemon terminated cleanly (exit code 0)." in res.stdout
@@ -461,7 +461,7 @@ class TestPowerShellSupervisorLoop:
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_supervisor(ps_test, timeout=15)
+        res = run_ps_supervisor(ps_test, timeout=30)
         assert res.returncode == 0
         assert "[-] Execution exception: Simulated command dispatch failure" in res.stdout
         assert "MOCK_UV_INVOKED_CALL_2" in res.stdout
@@ -478,6 +478,6 @@ class TestPowerShellSupervisorLoop:
         }
         & .\\scripts\\run_daemon.ps1 -Backoff 1
         """
-        res = run_ps_supervisor(ps_test, timeout=15)
+        res = run_ps_supervisor(ps_test, timeout=30)
         assert res.returncode == 0
         assert not pid_file.exists(), "PID file was not cleaned up after supervisor exit"

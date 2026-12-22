@@ -402,3 +402,42 @@ def test_dummy_celery_delay_returns_id() -> None:
     res = sample_task.delay(41)
     assert hasattr(res, "id") and isinstance(res.id, str) and len(res.id) > 0
     assert res.result == 42
+
+
+def test_backend_sentry_scrubbing_and_dsn_gating(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Sentry scrubbing strips PII/headers/tokens and init_sentry gates on SENTRY_DSN."""
+    import config
+
+    monkeypatch.delenv("SENTRY_DSN", raising=False)
+    assert config.init_sentry() is False
+
+    event = {
+        "logentry": {"message": "Failed for 2520090104 https://secret.example/x"},
+        "exception": {"values": [{"value": "Key AIzaSyDummyKey1234567890123456789012 failed"}]},
+        "extra": {"msg_text": "raw text", "sender_name": "Alice", "route": "/api/ask"},
+        "request": {
+            "headers": {"Authorization": "Bearer secret-jwt-12345", "Content-Type": "json"},
+            "data": {"question": "contact user@example.com or +91 9876543210"},
+        },
+    }
+    scrubbed = config.scrub_sentry_event(event, None)
+    assert scrubbed is not None
+    serialized = str(scrubbed)
+    assert "2520090104" not in serialized
+    assert "AIzaSyDummyKey" not in serialized
+    assert "https://secret.example" not in serialized
+    assert "secret-jwt-12345" not in serialized
+    assert "user@example.com" not in serialized
+    assert "9876543210" not in serialized
+    assert "msg_text" not in scrubbed["extra"]
+    assert "sender_name" not in scrubbed["extra"]
+    assert scrubbed["request"]["headers"]["Authorization"] == "[Filtered]"
+
+    with patch("sentry_sdk.init") as mock_init:
+        monkeypatch.setenv("SENTRY_DSN", "https://examplePublicKey@o0.ingest.sentry.io/0")
+        assert config.init_sentry() is True
+        mock_init.assert_called_once()
+        kwargs = mock_init.call_args.kwargs
+        assert kwargs["send_default_pii"] is False
+        assert kwargs["include_local_variables"] is False
+        assert kwargs["before_send"] is config.scrub_sentry_event

@@ -52,6 +52,7 @@ START_TIME = time.time()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    config.init_sentry()
     try:
         root_logger = logging.getLogger()
         if diagnostic_buffer not in root_logger.handlers:

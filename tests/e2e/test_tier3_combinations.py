@@ -23,7 +23,7 @@ from sqlalchemy import func, select
 from tests.e2e.harness import (
     PROJECT_ROOT,
     E2EClient,
-    main,
+    celery_worker,
 )
 
 
@@ -89,7 +89,7 @@ def test_pairwise_backend_upload_to_celery_shared_volume(
         mock_task.id = str(uuid.uuid4())
         return mock_task
 
-    with patch.object(main.parse_file_task, "delay", side_effect=mock_delay):
+    with patch.object(celery_worker.parse_file_task, "delay", side_effect=mock_delay):
         res = e2e_client.post("/api/upload/whatsapp", files=files)
         assert res.status_code == 200
         payload = res.json()
@@ -138,7 +138,7 @@ def test_pairwise_celery_task_update_to_api_poll(e2e_client: E2EClient) -> None:
     mock_async_result.status = "SUCCESS"
     mock_async_result.result = {"status": "done", "count": 42}
 
-    with patch("main.celery.result.AsyncResult", return_value=mock_async_result):
+    with patch("celery.result.AsyncResult", return_value=mock_async_result):
         res = e2e_client.get(f"/api/tasks/{task_id}")
         assert res.status_code == 200
         payload = res.json()
