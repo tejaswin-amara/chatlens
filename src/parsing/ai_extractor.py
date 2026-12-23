@@ -156,7 +156,10 @@ class AIExtractor:
         start_time = clock.now_ist()
         response = client.models.generate_content(
             model=self.model_name,
-            contents=[audio_part, prompt],
+            contents=types.Content(
+                role="user",
+                parts=[audio_part, types.Part.from_text(text=prompt)],
+            ),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
                 response_mime_type="application/json",
@@ -220,7 +223,10 @@ class AIExtractor:
         start_time = clock.now_ist()
         response = client.models.generate_content(
             model=self.model_name,
-            contents=[media_part, prompt],
+            contents=types.Content(
+                role="user",
+                parts=[media_part, types.Part.from_text(text=prompt)],
+            ),
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
                 response_mime_type="application/json",
