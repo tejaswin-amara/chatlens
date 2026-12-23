@@ -89,13 +89,15 @@ def sanitize_telegram_markdown(text: str, parse_mode: str = "MarkdownV2") -> str
     link_tokens: dict[str, tuple[str, str]] = {}
 
     def _stash_link(m: re.Match[str]) -> str:
+        nonlocal counter
         label = m.group(1)
         safe_url = _normalize_url(m.group(2))
         if not safe_url:
             return _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", m.group(0))
         token = f"XLINKTOKEN{counter}X"
         counter += 1
-        escaped_label = _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", _strip_code_spans_preserving_text(label))
+        stripped_label = _strip_code_spans_preserving_text(label)
+        escaped_label = _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", stripped_label)
         link_tokens[token] = (escaped_label, safe_url)
         return token
 
