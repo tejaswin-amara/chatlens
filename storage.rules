@@ -15,7 +15,8 @@ service firebase.storage {
       allow read: if isOwner(userId);
       allow create, update: if isOwner(userId) &&
                               request.resource != null &&
-                              request.resource.size < 50 * 1024 * 1024;
+                              request.resource.size < 50 * 1024 * 1024 &&
+                              request.resource.contentType.matches('text/plain|application/json|application/zip|application/x-zip-compressed');
       allow delete: if isOwner(userId);
     }
 

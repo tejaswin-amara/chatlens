@@ -283,9 +283,9 @@ class RegexParser:
             if code and code in upper_text:
                 return course_key, code
 
-        for course_key, code, pat in _COURSE_PATTERNS:
+        for course_key, course_code, pat in _COURSE_PATTERNS:
             if pat.search(upper_text):
-                return course_key, code
+                return course_key, course_code
         return None, None
 
     @staticmethod

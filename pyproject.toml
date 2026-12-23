@@ -106,5 +106,20 @@ module = [
     "pgvector.*",
     "turbovec",
     "turbovec.*",
+    # Bare fallback imports inside chatlens-v2/backend `except ImportError:` blocks
+    # (when type-checked from repo root as the `backend` package).
+    "analyzer",
+    "celery_worker",
+    "config",
+    "core.*",
+    "database",
+    "diagnostics",
+    "embeddings",
+    "firebase_auth",
+    "main",
+    "models",
+    "parsers",
+    "parsers.*",
+    "routers.*",
 ]
 ignore_missing_imports = true

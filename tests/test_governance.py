@@ -147,7 +147,7 @@ def test_zero_disclosure_pii_redaction():
     raw = (
         "Contact student Prudhvi at +91 98765 43210 or prudhvi@example.com. "
         "Aadhaar is 3456 7890 1234, Roll Number: 2520030286. "
-        "Bot token: 8691846900:AAFkAnl6roovQwJxKWXSbPHmCTpqv0OPVX8. "
+        "Bot token: 123456789:TEST_SYNTHETIC_TOKEN_NOT_REAL_00000. "
         f"Gemini Key: {fake_gemini_key}. "
         "Visit https://newerp.kluniversity.in/login for notes."
     )
@@ -162,7 +162,7 @@ def test_zero_disclosure_pii_redaction():
     assert "[AADHAAR_REDACTED]" in redacted
     assert "2520030286" not in redacted
     assert "[ROLL_NO_REDACTED]" in redacted
-    assert "8691846900:AAFkAnl6roovQwJxKWXSbPHmCTpqv0OPVX8" not in redacted
+    assert "123456789:TEST_SYNTHETIC_TOKEN_NOT_REAL_00000" not in redacted
     assert "[BOT_TOKEN_REDACTED]" in redacted
     assert fake_gemini_key not in redacted
     assert "[API_KEY_REDACTED]" in redacted

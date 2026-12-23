@@ -292,11 +292,17 @@ class TestLogRotationEnforcement:
         if not docker_bin:
             pytest.skip("Docker CLI not available")
 
+        compose_env = os.environ.copy()
+        for env_key in ("POSTGRES_PASSWORD", "REDIS_PASSWORD"):
+            if not compose_env.get(env_key):
+                compose_env[env_key] = f"ci-check-only-{env_key.lower()}"
+
         res = subprocess.run(  # noqa: S603
             [docker_bin, "compose", "-f", str(compose_path), "config", "--format", "json"],
             capture_output=True,
             text=True,
             cwd=PROJECT_ROOT,
+            env=compose_env,
         )
         assert res.returncode == 0, f"docker compose config failed: {res.stderr}"
         data = json.loads(res.stdout)

@@ -28,9 +28,9 @@ except ImportError:
     from database import get_db  # type: ignore[no-redef]
     from embeddings import DEFAULT_EMBEDDING_MODEL, generate_embedding  # type: ignore[no-redef]
     from models import Message  # type: ignore[no-redef]
+    from routers.chats import message_to_dict  # type: ignore[no-redef]
 
     import config  # type: ignore[no-redef]
-    from routers.chats import message_to_dict  # type: ignore[no-redef]
 
 try:
     from google import genai

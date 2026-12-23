@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+import urllib.parse
 from typing import Any
 
 import httpx
@@ -25,6 +26,98 @@ from src.utils.logging import get_logger
 logger = get_logger(__name__)
 
 ERP_BASE_URL = "https://newerp.kluniversity.in"
+_ERP_ALLOWED_HOST = "newerp.kluniversity.in"
+_MAX_ERP_REDIRECTS = 5
+
+
+def _validate_erp_url(url: str) -> str:
+    """Validate that a URL uses HTTPS on the exact newerp.kluniversity.in origin."""
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port is not None
+        or "@" in parsed.netloc
+        or ":" in parsed.netloc
+        or (parsed.hostname or "").lower() != _ERP_ALLOWED_HOST
+    ):
+        raise ValueError(f"Disallowed ERP URL origin: {url!r}")
+    return url
+
+
+def _resolve_erp_url(base_url: str, raw_url: str) -> str:
+    """Resolve a relative or absolute ERP URL and enforce the exact origin allowlist."""
+    _validate_erp_url(base_url)
+    candidate = raw_url.strip()
+    if not candidate:
+        raise ValueError("Empty ERP URL")
+    resolved = urllib.parse.urljoin(f"{base_url.rstrip('/')}/", candidate)
+    return _validate_erp_url(resolved)
+
+
+def _validate_final_response_url(res: httpx.Response) -> None:
+    """Verify the final response URL stays on the allowed ERP origin when available."""
+    try:
+        final_url = str(res.url)
+    except RuntimeError:
+        final_url = ""
+    if final_url:
+        _validate_erp_url(final_url)
+
+
+async def _get_same_origin(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """Perform an HTTP GET while validating the initial URL and every redirect target."""
+    current_url = _validate_erp_url(url)
+    for _ in range(_MAX_ERP_REDIRECTS + 1):
+        res = await client.get(current_url, headers=headers, follow_redirects=False)
+        if getattr(res, "is_redirect", False) and "location" in res.headers:
+            current_url = _resolve_erp_url(current_url, res.headers["location"])
+            continue
+        _validate_final_response_url(res)
+        return res
+    raise ValueError(f"Exceeded maximum redirects ({_MAX_ERP_REDIRECTS}) for ERP URL")
+
+
+async def _post_same_origin(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    data: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> httpx.Response:
+    """Perform an HTTP POST while validating initial URL, redirect targets, and final origin."""
+    current_url = _validate_erp_url(url)
+    method = "POST"
+    post_data = data
+    for _ in range(_MAX_ERP_REDIRECTS + 1):
+        if method == "POST":
+            res = await client.post(
+                current_url, data=post_data, headers=headers, follow_redirects=False
+            )
+        else:
+            res = await client.get(current_url, headers=headers, follow_redirects=False)
+        if getattr(res, "is_redirect", False) and "location" in res.headers:
+            current_url = _resolve_erp_url(current_url, res.headers["location"])
+            if res.status_code in (301, 302, 303):
+                method = "GET"
+                post_data = None
+            elif res.status_code in (307, 308):
+                pass
+            else:
+                method = "GET"
+                post_data = None
+            continue
+        _validate_final_response_url(res)
+        return res
+    raise ValueError(f"Exceeded maximum redirects ({_MAX_ERP_REDIRECTS}) for ERP URL")
+
+
 LOGIN_URL = f"{ERP_BASE_URL}/index.php?r=site%2Flogin"
 ATTENDANCE_INPUT_URL = (
     f"{ERP_BASE_URL}/index.php?r=studentattendance%2Fstudentdailyattendance%2Fsearchgetinput"
@@ -63,7 +156,7 @@ class KLUERPClient:
     ) -> None:
         self.username = username or settings.erp_username
         self.password = password or settings.erp_password.get_secret_value()
-        self.base_url = base_url
+        self.base_url = _validate_erp_url(base_url).rstrip("/")
         self._cookies: dict[str, str] = {}
         self._login_lock = asyncio.Lock()
         self._last_login_time: float = 0.0
@@ -159,7 +252,7 @@ class KLUERPClient:
             headers={"User-Agent": USER_AGENT},
             cookies=self._cookies,
             timeout=15.0,
-            follow_redirects=True,
+            follow_redirects=False,
         )
 
     async def solve_captcha(self, image_bytes: bytes) -> str:
@@ -223,10 +316,10 @@ class KLUERPClient:
             for attempt in range(1, max_retries + 1):
                 try:
                     async with httpx.AsyncClient(
-                        headers={"User-Agent": USER_AGENT}, timeout=15.0, follow_redirects=True
+                        headers={"User-Agent": USER_AGENT}, timeout=15.0, follow_redirects=False
                     ) as client:
                         # 1. Fetch login page
-                        login_res = await client.get(LOGIN_URL)
+                        login_res = await _get_same_origin(client, LOGIN_URL)
                         html = login_res.text
 
                         # 2. Extract CSRF token
@@ -248,15 +341,12 @@ class KLUERPClient:
                             return False
 
                         captcha_src = captcha_match.group(1).replace("&amp;", "&")
-                        if captcha_src.startswith("/"):
-                            captcha_url = f"{self.base_url}{captcha_src}"
-                        elif not captcha_src.startswith("http"):
-                            captcha_url = f"{self.base_url}/{captcha_src}"
-                        else:
-                            captcha_url = captcha_src
+                        captcha_url = _resolve_erp_url(self.base_url, captcha_src)
 
                         # 4. Download captcha image
-                        img_res = await client.get(captcha_url, headers={"Referer": LOGIN_URL})
+                        img_res = await _get_same_origin(
+                            client, captcha_url, headers={"Referer": LOGIN_URL}
+                        )
                         captcha_solution = await self.solve_captcha(img_res.content)
 
                         # Captcha refresh fallback if first solution is empty
@@ -265,7 +355,8 @@ class KLUERPClient:
                                 "Empty captcha solution; refreshing captcha", attempt=attempt
                             )
                             try:
-                                ref_res = await client.get(
+                                ref_res = await _get_same_origin(
+                                    client,
                                     CAPTCHA_REFRESH_URL,
                                     headers={
                                         "Referer": LOGIN_URL,
@@ -276,15 +367,17 @@ class KLUERPClient:
                                     ref_data = ref_res.json()
                                     ref_u = ref_data.get("url", "")
                                     if ref_u:
-                                        ref_full = (
-                                            f"{self.base_url}{ref_u}"
-                                            if ref_u.startswith("/")
-                                            else ref_u
-                                        )
-                                        new_img = await client.get(
-                                            ref_full, headers={"Referer": LOGIN_URL}
+                                        ref_full = _resolve_erp_url(self.base_url, str(ref_u))
+                                        new_img = await _get_same_origin(
+                                            client, ref_full, headers={"Referer": LOGIN_URL}
                                         )
                                         captcha_solution = await self.solve_captcha(new_img.content)
+                            except ValueError as sec_err:
+                                logger.warning(
+                                    "Blocked disallowed ERP URL during captcha refresh",
+                                    error=str(sec_err),
+                                )
+                                return False
                             except Exception as ref_err:
                                 logger.debug("Captcha refresh failed", error=str(ref_err))
 
@@ -302,7 +395,8 @@ class KLUERPClient:
                             "login-button": "",
                         }
 
-                        post_res = await client.post(
+                        post_res = await _post_same_origin(
+                            client,
                             LOGIN_URL,
                             data=form_data,
                             headers={"Referer": LOGIN_URL},
@@ -330,6 +424,14 @@ class KLUERPClient:
                             "ERP login attempt failed (possibly wrong captcha)", attempt=attempt
                         )
 
+                except ValueError as sec_err:
+                    logger.warning(
+                        "Blocked disallowed ERP URL during login",
+                        attempt=attempt,
+                        error=str(sec_err),
+                    )
+                    return False
+
                 except Exception as e:
                     logger.warning("ERP login attempt exception", attempt=attempt, error=str(e))
 
@@ -338,6 +440,10 @@ class KLUERPClient:
     def _is_session_expired(self, res: httpx.Response) -> bool:
         if res.status_code in (401, 403):
             return True
+        if getattr(res, "is_redirect", False):
+            location = str(res.headers.get("location", "")).lower()
+            if "site/login" in location or "site%2flogin" in location:
+                return True
         url_str = str(res.url)
         if hasattr(res, "request") and res.request and (not url_str or url_str == "https://"):
             url_str = str(res.request.url)
@@ -352,15 +458,16 @@ class KLUERPClient:
 
     async def fetch_page(self, url: str) -> str:
         """Fetches an ERP page using authenticated session cookies."""
+        safe_url = _validate_erp_url(url)
         async with self._get_http_client() as client:
-            res = await client.get(url)
+            res = await _get_same_origin(client, safe_url)
             if self._is_session_expired(res):
                 logger.info("ERP session expired. Re-authenticating...")
                 logged_in = await self.login()
                 if not logged_in:
                     return ""
                 async with self._get_http_client() as fresh_client:
-                    fresh_res = await fresh_client.get(url)
+                    fresh_res = await _get_same_origin(fresh_client, safe_url)
                     return fresh_res.text
             return res.text
 
@@ -378,7 +485,8 @@ class KLUERPClient:
             csrf = csrf_m.group(1) if csrf_m else ""
 
             async with self._get_http_client() as client:
-                res = await client.post(
+                res = await _post_same_origin(
+                    client,
                     ATTENDANCE_URL,
                     data={
                         "_csrf": csrf,
@@ -399,7 +507,8 @@ class KLUERPClient:
                         )
                         csrf = csrf_m.group(1) if csrf_m else ""
                         async with self._get_http_client() as fresh_client:
-                            res = await fresh_client.post(
+                            res = await _post_same_origin(
+                                fresh_client,
                                 ATTENDANCE_URL,
                                 data={
                                     "_csrf": csrf,
@@ -470,7 +579,8 @@ class KLUERPClient:
             csrf = csrf_m.group(1) if csrf_m else ""
 
             async with self._get_http_client() as client:
-                res = await client.post(
+                res = await _post_same_origin(
+                    client,
                     MARKS_URL,
                     data={
                         "_csrf": csrf,
@@ -488,7 +598,8 @@ class KLUERPClient:
                         )
                         csrf = csrf_m.group(1) if csrf_m else ""
                         async with self._get_http_client() as fresh_client:
-                            res = await fresh_client.post(
+                            res = await _post_same_origin(
+                                fresh_client,
                                 MARKS_URL,
                                 data={
                                     "_csrf": csrf,
@@ -568,17 +679,18 @@ class KLUERPClient:
     async def download_fee_receipt(self, order_id: str) -> bytes | None:
         """Download binary PDF fee payment receipt for a given order ID."""
         try:
-            url = (
+            encoded_order_id = urllib.parse.quote(str(order_id), safe="")
+            url = _validate_erp_url(
                 f"{self.base_url}/index.php?r=feepayments%2Fstudentfeeorderdetailsinfo"
-                f"%2Fdownloadreceipt&id={order_id}"
+                f"%2Fdownloadreceipt&id={encoded_order_id}"
             )
             async with self._get_http_client() as client:
-                res = await client.get(url)
+                res = await _get_same_origin(client, url)
                 if self._is_session_expired(res):
                     logger.info("ERP session expired during receipt download. Re-authenticating...")
                     if await self.login():
                         async with self._get_http_client() as fresh_client:
-                            res = await fresh_client.get(url)
+                            res = await _get_same_origin(fresh_client, url)
                 if (
                     res.status_code == 200
                     and len(res.content) > 0
