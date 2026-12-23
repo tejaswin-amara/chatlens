@@ -170,6 +170,6 @@ def init_sentry() -> bool:
         traces_sample_rate=0.1,
         include_local_variables=False,
         send_default_pii=False,
-        before_send=scrub_sentry_event,
+        before_send=scrub_sentry_event,  # type: ignore[arg-type]
     )
     return True
