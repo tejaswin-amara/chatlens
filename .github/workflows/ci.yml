@@ -97,6 +97,10 @@ jobs:
             nodejs.org:443
             registry.npmjs.org:443
             raw.githubusercontent.com:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudflare.docker.com:443
+            production.cloudfront.docker.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -135,7 +139,7 @@ jobs:
         run: uv run pytest -q -W error::RuntimeWarning
 
       - name: Run integration tests (-W error::RuntimeWarning)
-        run: uv run pytest -q -m integration -W error::RuntimeWarning
+        run: uv run pytest -q -m integration --allow-unix-socket --timeout=120 -W error::RuntimeWarning
 
       - name: Verify prompt drift between code and evaluation fixtures
         run: uv run pytest -q tests/test_prompt_drift.py
@@ -159,9 +163,11 @@ jobs:
             registry.npmjs.org:443
             packages.microsoft.com:443
             us-west-2.ec2.archive.ubuntu.com:80
+            azure.archive.ubuntu.com:80
             archive.ubuntu.com:443
             security.ubuntu.com:443
             cdn.playwright.dev:443
+            storage.googleapis.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
