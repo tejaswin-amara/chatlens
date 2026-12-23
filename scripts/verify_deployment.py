@@ -68,8 +68,10 @@ MANDATORY_ENV_VARS = {
     "POSTGRES_PASSWORD",
     "POSTGRES_DB",
     "DATABASE_URL",
+    "REDIS_PASSWORD",
     "REDIS_URL",
     "CELERY_BROKER_URL",
+    "CELERY_RESULT_BACKEND",
     "GEMINI_API_KEY",
     "GEMINI_MODEL",
     "GEMINI_DAILY_BUDGET",
@@ -95,6 +97,7 @@ MANDATORY_ENV_VARS = {
 
 SECRET_VARS_TO_CHECK_MASKING = {
     "POSTGRES_PASSWORD",
+    "REDIS_PASSWORD",
     "GEMINI_API_KEY",
     "TELEGRAM_API_HASH",
     "TELEGRAM_SESSION_STRING",
@@ -130,11 +133,17 @@ def check_compose_file() -> list[str]:
     docker_bin = shutil.which("docker")
     if docker_bin:
         try:
+            # Provide synthetic check-only placeholders if required secret vars are unset in CI
+            compose_env = os.environ.copy()
+            for env_key in ("POSTGRES_PASSWORD", "REDIS_PASSWORD"):
+                if not compose_env.get(env_key):
+                    compose_env[env_key] = f"ci-check-only-{env_key.lower()}"
             res = subprocess.run(
                 [docker_bin, "compose", "-f", str(compose_path), "config", "--format", "json"],
                 capture_output=True,
                 text=True,
                 cwd=PROJECT_ROOT,
+                env=compose_env,
                 check=False,
             )
             if res.returncode != 0:
@@ -160,6 +169,10 @@ def check_compose_file() -> list[str]:
         else:
             errors.append("PyYAML or Docker CLI is required to parse compose.yaml")
             return errors
+
+    if compose_data is None:
+        errors.append("Failed to parse compose.yaml into a mapping")
+        return errors
 
     services = compose_data.get("services") or {}
     volumes = compose_data.get("volumes") or {}
@@ -235,7 +248,25 @@ def check_compose_file() -> list[str]:
             errors.append(f"Expected 'restart: unless-stopped' policy on service '{svc_name}'")
     log_pass("Container restart policies verified")
 
-    # 8. Verify Firebase secret host path is not an accidentally created directory
+    # 8. Verify fail-closed database and Valkey hardening invariants
+    if "POSTGRES_PASSWORD:-postgres" in content:
+        errors.append(
+            "compose.yaml must not fall back to default POSTGRES_PASSWORD:-postgres; "
+            "require ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
+        )
+    if "redis" in services:
+        redis_cfg = services["redis"] or {}
+        redis_image = str(redis_cfg.get("image", ""))
+        if not redis_image.startswith("valkey/valkey:8-alpine@sha256:"):
+            errors.append(
+                f"Service 'redis' must use pinned valkey/valkey:8-alpine@sha256:... image "
+                f"(got '{redis_image}')"
+            )
+        redis_cmd = " ".join(str(part) for part in (redis_cfg.get("command") or []))
+        if "--requirepass" not in redis_cmd:
+            errors.append("Service 'redis' command must enforce --requirepass authentication")
+
+    # 9. Verify Firebase secret host path is not an accidentally created directory
     fb_secret_path = PROJECT_ROOT / "secrets" / "firebase-admin.json"
     if fb_secret_path.exists() and fb_secret_path.is_dir():
         errors.append(

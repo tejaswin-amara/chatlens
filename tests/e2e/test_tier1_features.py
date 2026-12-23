@@ -224,13 +224,13 @@ def test_f6_celery_result_backend_configuration() -> None:
 
 
 def test_f6_redis_healthcheck_contract(compose_config: dict) -> None:
-    """R4/F6: Redis service defines redis-cli ping healthcheck."""
+    """R4/F6: Redis/Valkey service defines valkey-cli/redis-cli ping healthcheck."""
     services = compose_config.get("services", {})
     redis_svc = services.get("redis", {})
     health = redis_svc.get("healthcheck", {})
     test_cmd = health.get("test", [])
     test_cmd_str = " ".join(test_cmd) if isinstance(test_cmd, list) else str(test_cmd)
-    assert "redis-cli" in test_cmd_str and "ping" in test_cmd_str
+    assert ("valkey-cli" in test_cmd_str or "redis-cli" in test_cmd_str) and "ping" in test_cmd_str
 
 
 def test_f6_shared_upload_volume_contract() -> None:
