@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kl-sync.local/contracts/erp/timetable.v1.schema.json",
+  "title": "KLU ERP Normalized Timetable Contract v1",
+  "description": "Shared v1 schema for weekly timetable grids extracted from newerp.kluniversity.in by kl-sync and chatlens, enforcing the Period 6 lunch invariant.",
+  "type": "object",
+  "required": [
+    "contractVersion",
+    "source",
+    "layout",
+    "lunchPeriod",
+    "periodsPresent",
+    "days"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "contractVersion": {
+      "const": "1.0"
+    },
+    "source": {
+      "const": "newerp.kluniversity.in"
+    },
+    "layout": {
+      "type": "string",
+      "enum": ["matrix_days_rows", "matrix_days_columns", "list_rows"]
+    },
+    "lunchPeriod": {
+      "const": 6
+    },
+    "periodsPresent": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 13
+      }
+    },
+    "days": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/daySchedule"
+      }
+    }
+  },
+  "$defs": {
+    "timetableSlot": {
+      "type": "object",
+      "required": ["period", "isLunch", "courseCode", "room", "raw"],
+      "additionalProperties": false,
+      "properties": {
+        "period": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 13
+        },
+        "isLunch": {
+          "type": "boolean"
+        },
+        "courseCode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "component": {
+          "type": "string",
+          "enum": ["L", "P", "S", "T", "V", "A"]
+        },
+        "section": {
+          "type": "string",
+          "minLength": 1
+        },
+        "room": {
+          "type": "string"
+        },
+        "raw": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "daySchedule": {
+      "type": "object",
+      "required": ["day", "slots"],
+      "additionalProperties": false,
+      "properties": {
+        "day": {
+          "type": "string",
+          "enum": [
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+            "Sunday"
+          ]
+        },
+        "slots": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/timetableSlot"
+          }
+        }
+      }
+    }
+  }
+}

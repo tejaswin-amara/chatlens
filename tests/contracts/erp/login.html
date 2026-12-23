@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Synthetic ERP Login</title>
+</head>
+<body>
+  <main class="login-container">
+    <h1>University Portal Sign In</h1>
+    <form id="login-form" action="/index.php?r=site%2Flogin" method="post">
+      <input type="hidden" name="_csrf" value="SYNTHETIC_CSRF_TOKEN_0000000001">
+      <div class="form-group field-loginform-username required">
+        <label for="loginform-username">University ID</label>
+        <input type="text" id="loginform-username" name="LoginForm[username]" placeholder="2400000001" autocomplete="off">
+        <p class="help-block help-block-error"></p>
+      </div>
+      <div class="form-group field-loginform-password required">
+        <label for="loginform-password">Password</label>
+        <input type="password" id="loginform-password" name="LoginForm[password]" autocomplete="off">
+        <p class="help-block help-block-error"></p>
+      </div>
+      <div class="form-group field-loginform-captcha required">
+        <img id="loginFormCaptcha-image" src="/index.php?r=site%2Fcaptcha&amp;v=synthetic01" alt="Synthetic CAPTCHA">
+        <input type="text" id="loginform-captcha" name="LoginForm[captcha]" autocomplete="off">
+        <p class="help-block help-block-error"></p>
+      </div>
+      <input type="hidden" name="LoginForm[qr_code]" value="">
+      <div class="form-group field-loginform-rememberme">
+        <input type="hidden" name="LoginForm[rememberMe]" value="0">
+        <label>
+          <input type="checkbox" id="loginform-rememberme" name="LoginForm[rememberMe]" value="1" checked>
+          Remember Me
+        </label>
+      </div>
+      <button type="submit" name="login-button">Login</button>
+    </form>
+  </main>
+</body>
+</html>
