@@ -37,7 +37,9 @@
     "@grpc/grpc-js": "^1.14.6",
     "baseline-browser-mapping": "^2.11.0",
     "browserslist": "^4.28.7",
-    "minimatch": "^11.0.3",
+    "cross-spawn": "^7.1.1",
+    "minimatch": "^11.0.8",
+    "vite": "^8.3.7",
     "websocket-driver": ">=0.8.3",
     "zod": "^4.6.6"
   }
