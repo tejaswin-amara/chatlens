@@ -1,99 +1,112 @@
-"""Markdown safety utilities and URL sanitization for Telegram formatting."""
-
 import re
-from urllib.parse import urlparse
+import urllib.parse
 
-URL_REGEX = re.compile(
-    r"(?:\[)?(https?://[^\s)\]]+)(?:\]\()?|(?:\bhttps?://[^\s)\]]+)", re.IGNORECASE
-)
+_CODE_SPAN_RE = re.compile(r"(`[^`\n]+`)")
+_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\((https?://[^\s\)\]]+)\)")
+_MARKDOWN_V2_ESCAPE_RE = re.compile(r"([_*\[\]()~`>#+\-=|{}.!\\])")
+_MARKDOWN_V1_ESCAPE_RE = re.compile(r"([_*`\[])")
 
 
-def extract_and_clean_urls(text: str) -> tuple[str, list[tuple[str, str]]]:
-    """Extract raw or malformed URLs from text and return cleaned prose and named links."""
-    links: list[tuple[str, str]] = []
+def _normalize_url(url: str) -> str:
+    stripped = url.strip()
+    if not stripped:
+        return ""
+    parsed = urllib.parse.urlsplit(stripped)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return urllib.parse.urlunsplit(parsed)
 
-    def _replace(match: re.Match) -> str:
-        url = match.group(1) or match.group(0)
-        url = url.rstrip(")].,;\"'")
-        parsed = urlparse(url)
-        netloc = parsed.netloc.lower()
 
-        if "drive.google.com" in netloc:
-            label = "Google Drive Folder"
-        elif "forms.gle" in netloc or ("docs.google.com" in netloc and "forms" in parsed.path):
-            label = "Google Form"
-        elif "codetantra" in netloc:
-            label = "CodeTantra Portal"
-        elif "github.com" in netloc:
-            label = "GitHub Repository"
+def _strip_code_spans_preserving_text(text: str) -> str:
+    return _CODE_SPAN_RE.sub(lambda m: m.group(1)[1:-1], text)
+
+
+def _escape_markdown_v1_segment(text: str) -> str:
+    """Escape characters that cause Telegram legacy Markdown parse errors."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "`":
+            # Backticks inside a legacy Markdown tip/callout render literally in Telegram
+            # clients when paired with *italic* spans; unwrap to plain text.
+            end = text.find("`", i + 1)
+            if end != -1:
+                out.append(text[i + 1 : end])
+                i = end + 1
+                continue
+        if ch in {"_", "[", "]"}:
+            out.append("\\" + ch)
         else:
-            label = "Submission Link"
-
-        links.append((label, url))
-        return f"🔗 [{label}]({url})"
-
-    cleaned_text = URL_REGEX.sub(_replace, text)
-
-    # Clean up broken brackets or trailing syntax debris
-    cleaned_text = re.sub(r"\[\s*🔗", "🔗", cleaned_text)
-    cleaned_text = re.sub(r"\(\s*🔗", "🔗", cleaned_text)
-    cleaned_text = re.sub(r"\s{2,}", " ", cleaned_text).strip()
-
-    return cleaned_text, links
+            out.append(ch)
+        i += 1
+    return "".join(out)
 
 
-def escape_markdown_underscores(text: str) -> str:
-    """Escape unescaped underscores outside code spans and link targets.
-
-    Prevents Telegram 400 Bad Request entity parse failures while preserving
-    code spans (`code_var`), multi-line code blocks, and markdown link URLs ([label](url)).
-    """
-    if not text or "_" not in text:
-        return text
-
-    # Split by inline code spans and code blocks: ```...``` or `...`
-    # Capturing group preserves delimiters at odd indexes
-    code_parts = re.split(r"(```[\s\S]*?```|`[^`\n]*`)", text)
-    for i in range(len(code_parts)):
-        # Even indexes are outside of code spans
-        if i % 2 == 0:
-            part = code_parts[i]
-            # Split by markdown links: [label](url)
-            link_parts = re.split(r"(\[[^\]]*\]\([^\)]*\))", part)
-            for j in range(len(link_parts)):
-                if j % 2 == 1:
-                    # Link: [label](url) -> escape underscores in label only
-                    m = re.match(r"^(\[[^\]]*\])(\([^\)]*\))$", link_parts[j])
-                    if m:
-                        label = re.sub(r"(?<!\\)_", r"\_", m.group(1))
-                        link_parts[j] = label + m.group(2)
-                else:
-                    # Plain text: escape unescaped underscores
-                    link_parts[j] = re.sub(r"(?<!\\)_", r"\_", link_parts[j])
-            code_parts[i] = "".join(link_parts)
-    return "".join(code_parts)
-
-
-def sanitize_markdown(text: str) -> str:
-    """Balance asterisks, backticks, and fix malformed markdown syntax to prevent Telegram 400."""
+def sanitize_telegram_markdown(text: str, parse_mode: str = "MarkdownV2") -> str:
+    """Sanitize outbound text for Telegram MarkdownV2 or legacy Markdown."""
     if not text:
         return ""
 
-    # Fix unclosed markdown links: e.g. "[https://... (" -> clean url
-    text = re.sub(r"\[(https?://[^\s\]]+)\]\(?", r"\1", text)
+    if parse_mode == "Markdown":
+        # Preserve explicit code blocks, unwrap inline backticks inside formatted lines
+        # so Telegram clients don't display literal backticks around /commands.
+        parts = text.split("```")
+        out_parts: list[str] = []
+        for idx, part in enumerate(parts):
+            if idx % 2 == 1:
+                out_parts.append("```" + part + "```")
+            else:
+                out_parts.append(_escape_markdown_v1_segment(part))
+        return "".join(out_parts)
 
-    # Fix unbalanced single backticks
-    backtick_count = text.count("`")
-    if backtick_count % 2 != 0:
-        text += "`"
+    placeholders: dict[str, str] = {}
+    counter = 0
 
-    # Fix unbalanced asterisks (double or single)
-    # Check bold asterisks first
-    bold_tokens = text.count("**")
-    if bold_tokens % 2 != 0:
-        text += "**"
+    def _stash(value: str) -> str:
+        nonlocal counter
+        token = f"XCODETOKEN{counter}X"
+        counter += 1
+        placeholders[token] = value
+        return token
 
-    # Escape unescaped underscores outside code spans
-    text = escape_markdown_underscores(text)
+    # Protect fenced code blocks first.
+    protected = re.sub(
+        r"```[a-zA-Z0-9_-]*\n[\s\S]*?```",
+        lambda m: _stash(m.group(0)),
+        text,
+    )
+    # Protect inline code spans.
+    protected = _CODE_SPAN_RE.sub(lambda m: _stash(m.group(0)), protected)
 
-    return text
+    # Protect valid Markdown links [label](https://...).
+    link_tokens: dict[str, tuple[str, str]] = {}
+
+    def _stash_link(m: re.Match[str]) -> str:
+        label = m.group(1)
+        safe_url = _normalize_url(m.group(2))
+        if not safe_url:
+            return _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", m.group(0))
+        token = f"XLINKTOKEN{counter}X"
+        counter += 1
+        escaped_label = _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", _strip_code_spans_preserving_text(label))
+        link_tokens[token] = (escaped_label, safe_url)
+        return token
+
+    protected = _LINK_RE.sub(_stash_link, protected)
+
+    # Escape remaining MarkdownV2 reserved characters.
+    escaped = _MARKDOWN_V2_ESCAPE_RE.sub(r"\\\1", protected)
+
+    for token, (label, safe_url) in link_tokens.items():
+        escaped = escaped.replace(token, f"[{label}]({safe_url})")
+    for token, raw_code in placeholders.items():
+        escaped = escaped.replace(token, raw_code)
+
+    return escaped
