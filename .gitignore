@@ -57,6 +57,7 @@ client_secret*.json
 chatlens_session*
 data/private/
 data/receipts/
+data/models/*.onnx
 
 # Logs & Scratch
 *.log

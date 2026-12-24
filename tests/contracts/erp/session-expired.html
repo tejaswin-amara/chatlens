@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Session Expired — Synthetic ERP Login</title>
+</head>
+<body>
+  <main class="login-container">
+    <div class="alert alert-warning">Your session has expired. Please sign in again.</div>
+    <form id="login-form" action="/index.php?r=site%2Flogin" method="post">
+      <input type="hidden" name="_csrf" value="SYNTHETIC_EXPIRED_CSRF_0000000002">
+      <input type="text" id="loginform-username" name="LoginForm[username]" value="">
+      <input type="password" id="loginform-password" name="LoginForm[password]" value="">
+      <input type="text" id="loginform-captcha" name="LoginForm[captcha]" value="">
+      <button type="submit" name="login-button">Login</button>
+    </form>
+  </main>
+</body>
+</html>

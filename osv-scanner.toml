@@ -1,0 +1,7 @@
+# Temporary, time-bounded ignores for upstream advisories with no published fix yet.
+# Remove each entry as soon as the fixed version is available on PyPI/npm.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-01-31
+reason = "Pillow 13.1.0 (fix for CVE-2026-137940 / ImageMath DIV_I/MOD_I overflow) is not yet published on PyPI (13.0.0 is latest). src/erp/captcha_onnx.py only uses Image.open().convert('RGBA').resize() and never uses ImageMath."

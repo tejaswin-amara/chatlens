@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     erp_username: str = Field(default="", alias="ERP_USERNAME")
     erp_password: SecretStr = Field(default=SecretStr(""), alias="ERP_PASSWORD")
+    captcha_onnx_model_path: str = Field(
+        default="data/models/crnn.onnx", alias="KL_ERP_CAPTCHA_MODEL"
+    )
     spark_chat_courses: str = Field(default="", alias="SPARK_CHAT_COURSES")
     telegram_user_rate_limit_rps: float = Field(default=1.0, alias="TELEGRAM_USER_RATE_LIMIT_RPS")
     telegram_group_rate_limit_rpm: float = Field(

@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 
 from src.config import settings
+from src.erp.captcha_onnx import solve_captcha_onnx
 from src.erp.scrapers import (
     parse_attendance_records,
     parse_cgpa_records,
@@ -256,7 +257,12 @@ class KLUERPClient:
         )
 
     async def solve_captcha(self, image_bytes: bytes) -> str:
-        """Solves the KLU ERP alphanumeric captcha with OCR character disambiguation."""
+        """Solves the KLU ERP captcha via local ONNX OCR first, then budgeted Gemini Vision."""
+        local_solution = await asyncio.to_thread(solve_captcha_onnx, image_bytes)
+        if local_solution:
+            logger.info("Solved ERP captcha via local ONNX OCR", length=len(local_solution))
+            return local_solution
+
         if not settings.gemini_api_key.get_secret_value():
             logger.warning("No Gemini API key configured for ERP captcha solving")
             return ""
