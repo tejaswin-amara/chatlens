@@ -1,71 +1,91 @@
-# ChatLens Enterprise SPARK PA Daemon Permanent 24/7 Autostart & Watchdog Manager
-# Ensures the daemon runs silently in the background, starts on Windows boot/logon,
-# and automatically recovers via scheduled watchdog if terminated or crashed.
+# ChatLens Enterprise SPARK PA Daemon Permanent 24/7 Autostart Manager
+# Registers the single ChatLens-PA-Daemon Windows Scheduled Task (AtLogOn + auto-restart)
+# and removes legacy triple-redundant autostart entries (VBS, HKCU Run, ChatLens-SPARK-Watchdog).
 
 [CmdletBinding()]
 param(
     [switch]$Uninstall,
     [switch]$Status,
     [switch]$StartNow,
-    [switch]$RemoveWatchdog,
-    [switch]$NoWatchdog
+    [switch]$RemoveWatchdog
 )
 
-$ScriptDir = Split-Path -Parent $PSCommandPath
-if (-not $ScriptDir) {
-    $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+$ScriptDir = if ($PSScriptRoot) {
+    $PSScriptRoot
+} else {
+    Split-Path -Parent $MyInvocation.MyCommand.Definition
 }
-$RepoRoot = if ($ScriptDir) { Split-Path -Parent $ScriptDir } else { "C:\Users\speed\Documents\antigravity\kind-faraday" }
+$RepoRoot = if ($ScriptDir) { Split-Path -Parent $ScriptDir } else { (Get-Location).Path }
 $ScriptPath = Join-Path $RepoRoot "scripts\run_daemon.ps1"
-$WatchdogPath = Join-Path $RepoRoot "scripts\watchdog.ps1"
+$TaskName = "ChatLens-PA-Daemon"
+
+# Legacy autostart entries cleaned up during install/uninstall
 $StartupFolder = [Environment]::GetFolderPath("Startup")
-$VbsLauncherPath = Join-Path $StartupFolder "ChatLens-SPARK-Daemon.vbs"
-$RegistryKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-$RegistryValueName = "ChatLens-SPARK-Daemon"
-$TaskName = "ChatLens-SPARK-Watchdog"
+$LegacyVbsPath = Join-Path $StartupFolder "ChatLens-SPARK-Daemon.vbs"
+$LegacyRegistryKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$LegacyRegistryValueName = "ChatLens-SPARK-Daemon"
+$LegacyTaskName = "ChatLens-SPARK-Watchdog"
+
+function Remove-LegacyAutostart {
+    if (Test-Path $LegacyVbsPath) {
+        Remove-Item $LegacyVbsPath -Force -ErrorAction SilentlyContinue
+        Write-Host "[+] Removed legacy Startup folder launcher ($LegacyVbsPath)." -ForegroundColor Green
+    }
+
+    $RegEntry = Get-ItemProperty -Path $LegacyRegistryKey -Name $LegacyRegistryValueName -ErrorAction SilentlyContinue
+    if ($RegEntry) {
+        Remove-ItemProperty -Path $LegacyRegistryKey -Name $LegacyRegistryValueName -ErrorAction SilentlyContinue
+        Write-Host "[+] Removed legacy HKCU Run registry entry ($LegacyRegistryValueName)." -ForegroundColor Green
+    }
+
+    $LegacyTask = Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue
+    if ($LegacyTask) {
+        Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        schtasks.exe /delete /tn "$LegacyTaskName" /f 2>&1 | Out-Null
+        Write-Host "[+] Removed legacy Scheduled Task ($LegacyTaskName)." -ForegroundColor Green
+    }
+}
 
 if ($Status) {
     Write-Host "==========================================" -ForegroundColor Cyan
-    Write-Host "  ChatLens SPARK Daemon Autostart Status  " -ForegroundColor Cyan
+    Write-Host "  ChatLens PA Daemon Autostart Status     " -ForegroundColor Cyan
     Write-Host "==========================================" -ForegroundColor Cyan
-    $VbsExists = Test-Path $VbsLauncherPath
-    Write-Host "  Startup Folder Link : $VbsExists ($VbsLauncherPath)" -ForegroundColor $(if ($VbsExists) { "Green" } else { "Gray" })
 
-    $RegEntry = (Get-ItemProperty -Path $RegistryKey -Name $RegistryValueName -ErrorAction SilentlyContinue).$RegistryValueName
-    $RegExists = [bool]$RegEntry
-    Write-Host "  HKCU Run Registry   : $RegExists" -ForegroundColor $(if ($RegExists) { "Green" } else { "Gray" })
-
-    $TaskObj = Get-ScheduledTask -TaskName "$TaskName" -ErrorAction SilentlyContinue
+    $TaskObj = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if (-not $TaskObj) {
-        Write-Host "  Windows Watchdog    : Not Installed (Disabled / Removed)" -ForegroundColor Gray
+        Write-Host "  Scheduled Task ($TaskName) : Not Installed" -ForegroundColor Gray
     } else {
         $TaskActive = [bool]($TaskObj.State -ne "Disabled")
-        Write-Host "  Windows Watchdog    : $TaskActive (State: $($TaskObj.State))" -ForegroundColor $(if ($TaskActive) { "Green" } else { "Red" })
+        Write-Host "  Scheduled Task ($TaskName) : $($TaskObj.State)" -ForegroundColor $(if ($TaskActive) { "Green" } else { "Red" })
     }
+
+    $VbsExists = Test-Path $LegacyVbsPath
+    $RegExists = [bool](Get-ItemProperty -Path $LegacyRegistryKey -Name $LegacyRegistryValueName -ErrorAction SilentlyContinue).$LegacyRegistryValueName
+    $LegacyTaskExists = [bool](Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue)
+    Write-Host "  Legacy Startup VBS  : $VbsExists" -ForegroundColor $(if ($VbsExists) { "Yellow" } else { "Gray" })
+    Write-Host "  Legacy HKCU Run     : $RegExists" -ForegroundColor $(if ($RegExists) { "Yellow" } else { "Gray" })
+    Write-Host "  Legacy Watchdog Task: $LegacyTaskExists" -ForegroundColor $(if ($LegacyTaskExists) { "Yellow" } else { "Gray" })
 
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$ScriptPath" -Status
     exit 0
 }
 
 if ($RemoveWatchdog) {
-    Write-Host "[*] Removing Windows Scheduled Watchdog Task..." -ForegroundColor Cyan
-    Unregister-ScheduledTask -TaskName "$TaskName" -Confirm:$false -ErrorAction SilentlyContinue
-    schtasks.exe /delete /tn "$TaskName" /f 2>&1 | Out-Null
-    Write-Host "[+] Removed Windows Scheduled Watchdog Task ($TaskName)." -ForegroundColor Green
+    Write-Host "[*] Removing legacy Windows Scheduled Watchdog Task..." -ForegroundColor Cyan
+    Unregister-ScheduledTask -TaskName $LegacyTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    schtasks.exe /delete /tn "$LegacyTaskName" /f 2>&1 | Out-Null
+    Write-Host "[+] Removed legacy Windows Scheduled Watchdog Task ($LegacyTaskName)." -ForegroundColor Green
     exit 0
 }
 
 if ($Uninstall) {
-    Write-Host "[*] Removing ChatLens SPARK Daemon autostart..." -ForegroundColor Cyan
-    if (Test-Path $VbsLauncherPath) {
-        Remove-Item $VbsLauncherPath -Force -ErrorAction SilentlyContinue
-        Write-Host "[+] Removed Startup folder shortcut." -ForegroundColor Green
+    Write-Host "[*] Removing ChatLens PA Daemon autostart..." -ForegroundColor Cyan
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "[+] Removed Scheduled Task ($TaskName)." -ForegroundColor Green
     }
-    Remove-ItemProperty -Path $RegistryKey -Name $RegistryValueName -ErrorAction SilentlyContinue
-    Write-Host "[+] Removed HKCU Run registry entry." -ForegroundColor Green
-
-    schtasks.exe /delete /tn "$TaskName" /f 2>&1 | Out-Null
-    Write-Host "[+] Removed Windows Scheduled Watchdog Task." -ForegroundColor Green
+    Remove-LegacyAutostart
 
     # Also stop running daemon
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$ScriptPath" -Stop
@@ -74,50 +94,30 @@ if ($Uninstall) {
 }
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  Configuring ChatLens SPARK Daemon 24/7 Autostart & Watchdog" -ForegroundColor Cyan
+Write-Host "  Configuring ChatLens PA Daemon Scheduled Task Autostart " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
-# 1. Create completely silent VBScript background launcher in Startup folder
-$VbsContent = @"
-' ChatLens SPARK Daemon 24/7 Autostart Launcher
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$ScriptPath"" -LogToFile -Continuous", 0, False
-"@
-$VbsContent | Out-File -FilePath $VbsLauncherPath -Encoding ascii -Force
-Write-Host "[+] Installed silent launcher in Windows Startup folder:" -ForegroundColor Green
-Write-Host "    $VbsLauncherPath" -ForegroundColor Gray
+# 1. Remove any legacy triple-redundant autostart entries
+Remove-LegacyAutostart
 
-# 2. Register in HKCU CurrentVersion\Run as secondary redundancy
-$LaunchCmd = "wscript.exe `"$VbsLauncherPath`""
-Set-ItemProperty -Path $RegistryKey -Name $RegistryValueName -Value $LaunchCmd -Force
-Write-Host "[+] Registered in HKCU CurrentVersion\Run registry key." -ForegroundColor Green
+# 2. Register the single ChatLens-PA-Daemon Scheduled Task
+$ActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -LogToFile"
+$Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $ActionArgs -WorkingDirectory $RepoRoot
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$Settings = New-ScheduledTaskSettingsSet `
+    -MultipleInstances IgnoreNew `
+    -RestartCount 3 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries
 
-# 3. Register persistent Windows Scheduled Task Watchdog (unless -NoWatchdog specified)
-if (-not $NoWatchdog) {
-    $TaskRegistered = $false
-    try {
-        $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$WatchdogPath`" -Quiet"
-        $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 2)
-        $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-        Register-ScheduledTask -TaskName "$TaskName" -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-        $TaskRegistered = $true
-    } catch {
-        $TaskCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $WatchdogPath -Quiet"
-        schtasks.exe /create /tn "$TaskName" /tr "$TaskCmd" /sc MINUTE /mo 2 /f 2>&1 | Out-Null
-        $TaskRegistered = ($LASTEXITCODE -eq 0)
-    }
-    if ($TaskRegistered) {
-        Write-Host "[+] Registered Windows Scheduled Task Watchdog ($TaskName, every 2 min, battery-safe)." -ForegroundColor Green
-    } else {
-        Write-Host "[!] Note: Could not register Windows Task Scheduler entry." -ForegroundColor Yellow
-    }
-} else {
-    Write-Host "[*] Skipping Windows Watchdog Task registration (-NoWatchdog specified)." -ForegroundColor Yellow
-}
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+Write-Host "[+] Registered Windows Scheduled Task ($TaskName, AtLogOn, RestartCount=3, battery-safe)." -ForegroundColor Green
 
-# 4. Start the daemon right now if requested or not already running
-Write-Host "[*] Launching SPARK background daemon now..." -ForegroundColor Cyan
-& powershell -NoProfile -ExecutionPolicy Bypass -File "$ScriptPath" -Background
+# 3. Start the task now
+Write-Host "[*] Starting $TaskName..." -ForegroundColor Cyan
+Start-ScheduledTask -TaskName $TaskName
 
 Start-Sleep -Seconds 3
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$ScriptPath" -Status
