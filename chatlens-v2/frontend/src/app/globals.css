@@ -108,8 +108,14 @@ dialog::backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-fade-up-stagger {
+  .animate-fade-up-stagger,
+  .animate-fade-in {
     animation: none;
+  }
+  dialog[open],
+  dialog::backdrop {
+    animation: none;
+    transition: none;
   }
 }
 
