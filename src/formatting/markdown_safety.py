@@ -6,6 +6,8 @@ from urllib.parse import urlparse
 URL_REGEX = re.compile(
     r"(?:\[)?(https?://[^\s)\]]+)(?:\]\()?|(?:\bhttps?://[^\s)\]]+)", re.IGNORECASE
 )
+_INLINE_BOLD_RE = re.compile(r"(?<!\*)\*([^\s*\n](?:[^*\n]*[^\s*\n])?)\*(?!\*)")
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 
 def extract_and_clean_urls(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -74,6 +76,19 @@ def escape_markdown_underscores(text: str) -> str:
     return "".join(code_parts)
 
 
+def _unwrap_code_in_bold(text: str) -> str:
+    """Unwrap inline backticks nested inside legacy Markdown *bold* spans."""
+    if "*" not in text or "`" not in text:
+        return text
+    parts = re.split(r"(```[\s\S]*?```)", text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _INLINE_BOLD_RE.sub(
+            lambda m: "*" + _INLINE_CODE_RE.sub(r"\1", m.group(1)) + "*",
+            parts[i],
+        )
+    return "".join(parts)
+
+
 def sanitize_markdown(text: str) -> str:
     """Balance asterisks, backticks, and fix malformed markdown syntax to prevent Telegram 400."""
     if not text:
@@ -81,6 +96,9 @@ def sanitize_markdown(text: str) -> str:
 
     # Fix unclosed markdown links: e.g. "[https://... (" -> clean url
     text = re.sub(r"\[(https?://[^\s\]]+)\]\(?", r"\1", text)
+
+    # Unwrap inline code spans nested inside legacy Markdown *bold* spans
+    text = _unwrap_code_in_bold(text)
 
     # Fix unbalanced single backticks
     backtick_count = text.count("`")

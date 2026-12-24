@@ -246,6 +246,21 @@ def test_sanitize_markdown_escapes_underscores_outside_code():
     assert sanitize_markdown("Already CS\\_101") == "Already CS\\_101"
 
 
+def test_sanitize_markdown_unwraps_inline_code_in_bold():
+    tip = "💡 *Use `/today` or `/tomorrow` for live classes or `/exam` for lab dates.*"
+    expected_tip = "💡 *Use /today or /tomorrow for live classes or /exam for lab dates.*"
+    assert sanitize_markdown(tip) == expected_tip
+
+    assert sanitize_markdown("• `/today`") == "• `/today`"
+    assert sanitize_markdown("*bold1* `/cmd` *bold2*") == "*bold1* `/cmd` *bold2*"
+
+    fenced = "```\n*keep `code`*\n```"
+    assert sanitize_markdown(fenced) == fenced
+
+    mixed = "*Use `/my_cmd`* for raw_var and `code_var`"
+    assert sanitize_markdown(mixed) == "*Use /my\\_cmd* for raw\\_var and `code_var`"
+
+
 def test_templates_event_receipt_and_review():
     from src.formatting.templates import (
         render_calendar_conflict,
