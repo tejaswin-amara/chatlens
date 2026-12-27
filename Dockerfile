@@ -14,9 +14,9 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Cache dependencies
+# Cache dependencies (including local ONNX OCR stack)
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra ocr --no-install-project
 
 # Runtime stage
 FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b AS runtime
@@ -24,7 +24,10 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/app/.venv/bin:$PATH" \
-    TZ="Asia/Kolkata"
+    TZ="Asia/Kolkata" \
+    PORT=7860 \
+    SPARK_DB="/tmp/spark.db" \
+    ENABLE_HEALTH_SERVER="true"
 
 WORKDIR /app
 
@@ -45,7 +48,9 @@ RUN chown -R appuser:appgroup /app
 
 USER appuser
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import os, sqlite3; db = os.getenv('SPARK_DB', 'spark.db'); conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True); conn.execute('PRAGMA integrity_check'); conn.close()" || exit 1
+EXPOSE 7860
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD python -c "import os, urllib.request; port = os.getenv('PORT', '7860'); urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=4)" || exit 1
 
 CMD ["python", "-m", "src.main"]

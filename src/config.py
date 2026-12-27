@@ -61,6 +61,10 @@ class Settings(BaseSettings):
         default=300, alias="CIRCUIT_BREAKER_COOLDOWN_SECONDS"
     )
     startup_debounce_seconds: int = Field(default=900, alias="STARTUP_DEBOUNCE_SECONDS")
+    port: int = Field(default=7860, alias="PORT")
+    enable_health_server: bool = Field(default=False, alias="ENABLE_HEALTH_SERVER")
+    spark_state_sync_url: str | None = Field(default=None, alias="SPARK_STATE_SYNC_URL")
+    spark_state_sync_token: SecretStr | None = Field(default=None, alias="SPARK_STATE_SYNC_TOKEN")
 
     @property
     def allowed_chat_ids(self) -> list[int]:

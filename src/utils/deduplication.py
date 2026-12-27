@@ -192,6 +192,16 @@ class MessageDeduplicator:
                 );
                 CREATE INDEX IF NOT EXISTS idx_knowledge_docs_source
                     ON knowledge_docs (source);
+
+                CREATE TABLE IF NOT EXISTS failure_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    component TEXT NOT NULL,
+                    error_type TEXT NOT NULL,
+                    message TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_failure_log_ts
+                    ON failure_log (ts);
                 """
             )
             self._initialized_dbs.add(target)
@@ -711,6 +721,147 @@ class MessageDeduplicator:
                     }
                 )
             return results
+
+    def record_failure(self, component: str, error_type: str, message: str) -> int:
+        """Persist a scrubbed runtime failure into the capped failure_log table (max 500)."""
+        from src.utils.logging import _redact_str
+
+        now = time.time()
+        clean_component = _redact_str(str(component or "unknown"))[:120]
+        clean_type = _redact_str(str(error_type or "Error"))[:120]
+        clean_msg = _redact_str(str(message or ""))[:500]
+        with self._get_conn() as conn:
+            cur = conn.execute(
+                "INSERT INTO failure_log (ts, component, error_type, message) VALUES (?, ?, ?, ?)",
+                (now, clean_component, clean_type, clean_msg),
+            )
+            conn.execute(
+                "DELETE FROM failure_log WHERE id NOT IN "
+                "(SELECT id FROM failure_log ORDER BY id DESC LIMIT 500)"
+            )
+            return cur.lastrowid or 0
+
+    def list_recent_failures(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return newest-first scrubbed failure records."""
+        capped = max(1, min(int(limit), 100))
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, ts, component, error_type, message "
+                "FROM failure_log ORDER BY id DESC LIMIT ?",
+                (capped,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r[0]),
+                    "ts": float(r[1]),
+                    "component": str(r[2]),
+                    "error_type": str(r[3]),
+                    "message": str(r[4]),
+                }
+                for r in rows
+            ]
+
+    def count_recent_failures(self, window_seconds: float = 3600.0) -> int:
+        """Count failures recorded within ``window_seconds``."""
+        cutoff = time.time() - max(0.0, float(window_seconds))
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM failure_log WHERE ts >= ?", (cutoff,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def export_cloud_snapshot(self) -> dict[str, Any]:
+        """Export durable meta, chat_state, and recent failure_log for cloud sync."""
+        with self._get_conn() as conn:
+            meta_rows = conn.execute("SELECT key, value FROM meta").fetchall()
+            chat_rows = conn.execute("SELECT chat_id, last_id, updated FROM chat_state").fetchall()
+            fail_rows = conn.execute(
+                "SELECT ts, component, error_type, message "
+                "FROM failure_log ORDER BY id DESC LIMIT 100"
+            ).fetchall()
+        return {
+            "meta": {str(k): str(v) for k, v in meta_rows if v is not None},
+            "chat_state": [
+                {"chat_id": int(r[0]), "last_id": int(r[1]), "updated": float(r[2] or 0.0)}
+                for r in chat_rows
+            ],
+            "failure_log": [
+                {
+                    "ts": float(r[0]),
+                    "component": str(r[1]),
+                    "error_type": str(r[2]),
+                    "message": str(r[3]),
+                }
+                for r in reversed(fail_rows)
+            ],
+        }
+
+    def import_cloud_snapshot(self, snapshot: dict[str, Any]) -> int:
+        """Hydrate meta, chat_state, and failure_log from a cloud snapshot transactionally."""
+        if not isinstance(snapshot, dict):
+            return 0
+        from src.utils.logging import _redact_str
+
+        applied = 0
+        with self._get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                meta = snapshot.get("meta")
+                if isinstance(meta, dict):
+                    for k, v in meta.items():
+                        if isinstance(k, str) and v is not None:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                                (k, str(v)),
+                            )
+                            applied += 1
+                chats = snapshot.get("chat_state")
+                if isinstance(chats, list):
+                    for row in chats:
+                        if not isinstance(row, dict):
+                            continue
+                        try:
+                            cid = int(row["chat_id"])
+                            lid = int(row["last_id"])
+                            upd = float(row.get("updated") or 0.0)
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        conn.execute(
+                            "INSERT INTO chat_state (chat_id, last_id, updated) VALUES (?, ?, ?) "
+                            "ON CONFLICT(chat_id) DO UPDATE SET "
+                            "last_id = MAX(last_id, excluded.last_id), "
+                            "updated = MAX(COALESCE(updated, 0), COALESCE(excluded.updated, 0))",
+                            (cid, lid, upd),
+                        )
+                        applied += 1
+                fails = snapshot.get("failure_log")
+                if isinstance(fails, list):
+                    existing = conn.execute("SELECT COUNT(*) FROM failure_log").fetchone()
+                    if existing and int(existing[0]) == 0:
+                        for row in fails[-100:]:
+                            if not isinstance(row, dict):
+                                continue
+                            try:
+                                ts_val = float(row.get("ts") or time.time())
+                            except (TypeError, ValueError):
+                                ts_val = time.time()
+                            conn.execute(
+                                "INSERT INTO failure_log (ts, component, error_type, message) "
+                                "VALUES (?, ?, ?, ?)",
+                                (
+                                    ts_val,
+                                    _redact_str(str(row.get("component") or "unknown"))[:120],
+                                    _redact_str(str(row.get("error_type") or "Error"))[:120],
+                                    _redact_str(str(row.get("message") or ""))[:500],
+                                ),
+                            )
+                            applied += 1
+                conn.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+                raise
+        return applied
 
 
 deduplicator = MessageDeduplicator()
