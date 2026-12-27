@@ -365,3 +365,30 @@ async def test_erp_client_solve_captcha_singleton():
         result = await client.solve_captcha(b"fake_png_bytes")
         assert result == "7k4m"
         mock_genai_client.models.generate_content.assert_called_once()
+
+
+def test_workspace_auth_build_service_uses_authorized_http_timeout():
+    """Verify _build_service wraps httplib2.Http(timeout=15) and sets cache_discovery=False."""
+    auth = GoogleWorkspaceAuth()
+    dummy_creds = MagicMock()
+    mock_http = MagicMock()
+    mock_authed_http = MagicMock()
+    mock_service = MagicMock()
+
+    with (
+        patch.object(auth, "get_credentials", return_value=dummy_creds),
+        patch("httplib2.Http", return_value=mock_http) as mock_http_cls,
+        patch(
+            "google_auth_httplib2.AuthorizedHttp", return_value=mock_authed_http
+        ) as mock_authed_cls,
+        patch("src.workspace.auth.build", return_value=mock_service) as mock_build,
+    ):
+        svc = auth._build_service("calendar", "v3")
+
+    assert svc is mock_service
+    mock_http_cls.assert_called_once_with(timeout=15)
+    mock_authed_cls.assert_called_once_with(dummy_creds, http=mock_http)
+    mock_build.assert_called_once_with(
+        "calendar", "v3", http=mock_authed_http, cache_discovery=False
+    )
+    assert "credentials" not in mock_build.call_args.kwargs

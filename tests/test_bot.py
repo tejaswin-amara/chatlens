@@ -1,8 +1,16 @@
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+import respx
 
-from src.notify.bot import DEFAULT_BOT_COMMANDS, BotClient, BotError
+from src.notify.bot import (
+    DEFAULT_BOT_COMMANDS,
+    BotClient,
+    BotConflictError,
+    BotError,
+    BotRateLimitedError,
+)
 
 
 @pytest.fixture
@@ -392,3 +400,104 @@ def test_bot_send_markdown_massive_underscores_avoids_telegram_400(mock_bot):
     text = "@bot " + ("a_b " * 950)
     res = mock_bot.send(text, chat_id=123456789, parse_mode="Markdown")
     assert res["ok"] is True
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_200_ok(mock_bot):
+    url = f"{mock_bot.base_url}/getUpdates"
+    expected = {"ok": True, "result": [{"update_id": 10}]}
+    route = respx.post(url).mock(return_value=httpx.Response(200, json=expected))
+
+    res = await mock_bot.get_updates_async(offset=10, timeout=25)
+    assert route.called
+    assert res == expected
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_429_rate_limited(mock_bot):
+    import time
+
+    from src.utils.deduplication import deduplicator
+
+    url = f"{mock_bot.base_url}/getUpdates"
+    respx.post(url).mock(
+        return_value=httpx.Response(429, json={"parameters": {"retry_after": 120}})
+    )
+
+    before = time.time()
+    with pytest.raises(BotRateLimitedError) as excinfo:
+        await mock_bot.get_updates_async(offset=0, timeout=25)
+
+    assert excinfo.value.retry_after == 60
+    stored = deduplicator.meta_get("telegram_backoff_until")
+    assert stored is not None
+    assert float(stored) >= before + 60
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_409_conflict(mock_bot):
+    url = f"{mock_bot.base_url}/getUpdates"
+    respx.post(url).mock(return_value=httpx.Response(409, json={"description": "Conflict"}))
+
+    with pytest.raises(BotConflictError):
+        await mock_bot.get_updates_async(offset=0, timeout=25)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_500_scrubs_token(mock_bot):
+    url = f"{mock_bot.base_url}/getUpdates"
+    respx.post(url).mock(
+        return_value=httpx.Response(500, text=f"Server error for {mock_bot.token}")
+    )
+
+    with pytest.raises(BotError) as excinfo:
+        await mock_bot.get_updates_async(offset=0, timeout=25)
+
+    assert "500" in str(excinfo.value)
+    assert mock_bot.token not in str(excinfo.value)
+    assert "***" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_connect_error_scrubs_token(mock_bot):
+    url = f"{mock_bot.base_url}/getUpdates"
+    respx.post(url).mock(side_effect=httpx.ConnectError(f"Connection refused for {mock_bot.token}"))
+
+    with pytest.raises(BotError) as excinfo:
+        await mock_bot.get_updates_async(offset=0, timeout=25)
+
+    assert mock_bot.token not in str(excinfo.value)
+    assert "***" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_bot_get_updates_async_read_timeout_propagates(mock_bot):
+    url = f"{mock_bot.base_url}/getUpdates"
+    respx.post(url).mock(side_effect=httpx.ReadTimeout("poll timed out"))
+
+    with pytest.raises(httpx.ReadTimeout):
+        await mock_bot.get_updates_async(offset=0, timeout=25)
+
+
+@pytest.mark.asyncio
+async def test_bot_create_poll_client_config(mock_bot):
+    client = mock_bot.create_poll_client(poll_timeout=25)
+    try:
+        assert isinstance(client, httpx.AsyncClient)
+        pool = client._transport._pool  # type: ignore[union-attr]
+        assert pool._http2 is False
+        assert pool._max_connections == 10
+        assert pool._max_keepalive_connections == 4
+        assert pool._keepalive_expiry == 30.0
+        assert client.timeout.connect == 10.0
+        assert client.timeout.read == 35.0
+        assert client.timeout.write == 10.0
+        assert client.timeout.pool == 5.0
+    finally:
+        await client.aclose()

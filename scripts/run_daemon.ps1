@@ -293,13 +293,15 @@ except Exception as e:
         exit 1
     }
 
-    # 3. Verify meta table last_heartbeat or last_startup_notify_ts freshness (< 180s)
+    # 3. Verify meta table last_heartbeat/last_startup_notify_ts freshness (< 180s)
+    #    and last_bot_poll_ok_ts freshness (< 180s) when present
     $freshnessPy = @'
 import sys, sqlite3, time
 from pathlib import Path
 try:
     c = sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True, timeout=5)
     rows = dict(c.execute('SELECT key, value FROM meta').fetchall())
+    now = time.time()
     valid_ts = []
     for k in ('last_heartbeat', 'last_startup_notify_ts'):
         v = rows.get(k)
@@ -312,13 +314,24 @@ try:
         print('MISSING')
         sys.exit(1)
     ts, source = max(valid_ts, key=lambda x: x[0])
-    age = time.time() - ts
-    if -60 <= age < 180:
-        print('FRESH: age=' + str(round(age, 1)) + 's (' + source + ')')
-        sys.exit(0)
-    else:
+    age = now - ts
+    if not (-60 <= age < 180):
         print('STALE: age=' + str(round(age, 1)) + 's (' + source + ')')
         sys.exit(1)
+    poll_raw = rows.get('last_bot_poll_ok_ts')
+    poll_suffix = ''
+    if poll_raw:
+        try:
+            poll_age = now - float(poll_raw)
+        except (ValueError, TypeError):
+            print('STALE_POLL: invalid value (last_bot_poll_ok_ts)')
+            sys.exit(1)
+        if not (-60 <= poll_age < 180):
+            print('STALE_POLL: age=' + str(round(poll_age, 1)) + 's (last_bot_poll_ok_ts)')
+            sys.exit(1)
+        poll_suffix = ', last_bot_poll_ok_ts age=' + str(round(poll_age, 1)) + 's'
+    print('FRESH: age=' + str(round(age, 1)) + 's (' + source + ')' + poll_suffix)
+    sys.exit(0)
 except Exception as e:
     print('ERROR: ' + str(e))
     sys.exit(1)

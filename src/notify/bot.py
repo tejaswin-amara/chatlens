@@ -4,6 +4,8 @@ import threading
 import time
 from typing import Any
 
+import httpx
+
 from src.config import settings
 from src.utils.logging import get_logger
 
@@ -479,6 +481,93 @@ class BotClient:
         except Exception as e:
             logger.debug("Failed to set bot commands", error=str(e), scope=scope)
             return {"ok": False, "description": str(e)}
+
+    def create_poll_client(self, poll_timeout: int = 25) -> httpx.AsyncClient:
+        """Create a dedicated keep-alive HTTP/1.1 client for async Bot API long-polling."""
+        return httpx.AsyncClient(
+            http2=False,
+            limits=httpx.Limits(
+                max_connections=10,
+                max_keepalive_connections=4,
+                keepalive_expiry=30.0,
+            ),
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=float(poll_timeout + 10),
+                write=10.0,
+                pool=5.0,
+            ),
+        )
+
+    def _scrub_token(self, text: str) -> str:
+        if self.token:
+            return text.replace(self.token, "***")
+        return text
+
+    async def get_updates_async(
+        self,
+        offset: int,
+        timeout: int = 25,  # noqa: ASYNC109
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Long-poll Telegram Bot API getUpdates using native async httpx (zero thread leaks)."""
+        if not self.base_url:
+            raise ValueError("BOT_TOKEN is not set")
+
+        url = f"{self.base_url}/getUpdates"
+        if not url.startswith("https://api.telegram.org/"):
+            raise ValueError("Invalid URL scheme")
+
+        payload = {
+            "offset": offset,
+            "timeout": timeout,
+            "allowed_updates": ["callback_query", "message"],
+        }
+
+        async def _post(active_client: httpx.AsyncClient) -> dict[str, Any]:
+            try:
+                resp = await active_client.post(url, json=payload)
+            except httpx.TimeoutException:
+                raise
+            except (httpx.HTTPError, OSError) as e:
+                raise BotError(f"Telegram Bot Network Error: {self._scrub_token(str(e))}") from None
+
+            if resp.status_code == 429:
+                from src.utils.deduplication import deduplicator
+
+                try:
+                    err_data = resp.json()
+                    raw_retry = err_data.get("parameters", {}).get("retry_after", 1)
+                    retry_after = min(max(int(raw_retry), 1), 60)
+                except (ValueError, TypeError, AttributeError):
+                    retry_after = 1
+                backoff_until = time.time() + retry_after + 2
+                deduplicator.meta_set("telegram_backoff_until", str(backoff_until))
+                raise BotRateLimitedError(retry_after)
+
+            if resp.status_code == 409:
+                raise BotConflictError()
+
+            if resp.status_code >= 400:
+                err_msg = self._scrub_token(resp.text)
+                raise BotError(f"Telegram Bot HTTPError {resp.status_code}: {err_msg}")
+
+            try:
+                data = resp.json()
+            except ValueError as e:
+                raise BotError(
+                    f"Telegram Bot invalid JSON response: {self._scrub_token(str(e))}"
+                ) from e
+
+            if not isinstance(data, dict):
+                raise BotError("Telegram Bot invalid response payload")
+            return data
+
+        if client is not None:
+            return await _post(client)
+        async with self.create_poll_client(poll_timeout=timeout) as temp_client:
+            return await _post(temp_client)
 
     def get_updates(
         self,

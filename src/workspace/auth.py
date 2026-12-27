@@ -51,14 +51,25 @@ class GoogleWorkspaceAuth:
 
         return self._creds
 
+    def _build_service(self, service_name: str, version: str) -> Resource:
+        creds = self.get_credentials()
+        try:
+            import google_auth_httplib2  # type: ignore[import-untyped]
+            import httplib2  # type: ignore[import-untyped]
+
+            authed_http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=15))
+            return build(service_name, version, http=authed_http, cache_discovery=False)
+        except ImportError:
+            return build(service_name, version, credentials=creds, cache_discovery=False)
+
     def get_calendar_service(self) -> Resource:
-        return build("calendar", "v3", credentials=self.get_credentials())
+        return self._build_service("calendar", "v3")
 
     def get_tasks_service(self) -> Resource:
-        return build("tasks", "v1", credentials=self.get_credentials())
+        return self._build_service("tasks", "v1")
 
     def get_sheets_service(self) -> Resource:
-        return build("sheets", "v4", credentials=self.get_credentials())
+        return self._build_service("sheets", "v4")
 
 
 workspace_auth = GoogleWorkspaceAuth()

@@ -2,9 +2,11 @@
 
 import asyncio
 import contextlib
+import inspect
 import signal
 import sys
 
+import httpx
 from telethon.errors import (
     AuthKeyUnregisteredError,
     FloodWaitError,
@@ -26,14 +28,13 @@ async def bot_callback_poll() -> None:
     if not settings.bot_token or not settings.owner_chat_id:
         return
 
-    import asyncio
-
     from src.ingestion.handlers import (
         handle_bot_callback,
         handle_bot_command,
         handle_undo_command,
     )
-    from src.notify.bot import BotRateLimitedError, bot
+    from src.notify.bot import BotConflictError, BotError, BotRateLimitedError, bot
+    from src.utils import clock
     from src.utils.deduplication import deduplicator
 
     await asyncio.to_thread(bot.delete_webhook)
@@ -48,30 +49,104 @@ async def bot_callback_poll() -> None:
 
     saved_offset = deduplicator.meta_get("telegram_bot_update_offset")
     offset = int(saved_offset) if saved_offset and saved_offset.isdigit() else 0
-    logger.info("Bot callback polling started", initial_offset=offset)
+    logger.info(
+        "Bot callback polling started (async long-poll, timeout=25s)",
+        initial_offset=offset,
+    )
 
-    while True:
-        try:
+    # ponytail: local PC long-polling pauses during OS sleep; upgrade to Cloudflare
+    # Workers webhook (@cloudflare/think/messengers/telegram) for 24/7 sleep-free uptime.
+    poll_timeout = 25
+    poll_client: httpx.AsyncClient | None = None
+    consecutive_errors = 0
+    backoff = 1.0
+
+    async def _reset_poll_client() -> None:
+        nonlocal poll_client, consecutive_errors
+        if poll_client is not None:
+            with contextlib.suppress(Exception):
+                await poll_client.aclose()
+            poll_client = None
+        consecutive_errors = 0
+
+    def _scrub_err(err: BaseException) -> str:
+        text = str(err)
+        scrubber = getattr(bot, "_scrub_token", None)
+        if callable(scrubber):
+            return str(scrubber(text))
+        token_val = getattr(bot, "token", None)
+        if token_val:
+            return text.replace(str(token_val), "***")
+        return text
+
+    try:
+        while True:
             try:
-                updates = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        bot.get_updates,
-                        offset,
-                        1,
-                        max_sleep=0.0,
-                        conflict_sleep=0.0,
-                    ),
-                    timeout=35.0,
-                )
-            except BotRateLimitedError as rate_err:
-                await asyncio.sleep(min(rate_err.retry_after, 60))
-                continue
-            except TimeoutError:
-                logger.debug("get_updates poll timed out, cycling loop")
-                continue
+                if poll_client is None:
+                    poll_client = bot.create_poll_client(poll_timeout=poll_timeout)
 
-            if updates and "result" in updates:
-                for up in updates["result"]:
+                try:
+                    updates = await asyncio.wait_for(
+                        bot.get_updates_async(offset, timeout=poll_timeout, client=poll_client),
+                        timeout=40.0,
+                    )
+                except BotConflictError:
+                    logger.warning("Bot 409 Conflict. Another instance is running.")
+                    await asyncio.sleep(5)
+                    continue
+                except BotRateLimitedError as rate_err:
+                    await asyncio.sleep(min(rate_err.retry_after, 60))
+                    continue
+                except (TimeoutError, httpx.TimeoutException):
+                    consecutive_errors += 1
+                    logger.debug(
+                        "get_updates_async timed out, cycling loop",
+                        consecutive_errors=consecutive_errors,
+                    )
+                    if consecutive_errors >= 3:
+                        logger.warning(
+                            "Resetting bot poll HTTP client after consecutive timeouts",
+                            consecutive_errors=consecutive_errors,
+                        )
+                        await _reset_poll_client()
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                except (BotError, httpx.HTTPError) as net_err:
+                    consecutive_errors += 1
+                    logger.error(
+                        "Bot callback polling error",
+                        error=_scrub_err(net_err),
+                        consecutive_errors=consecutive_errors,
+                    )
+                    if consecutive_errors >= 3:
+                        logger.warning(
+                            "Resetting bot poll HTTP client after consecutive errors",
+                            consecutive_errors=consecutive_errors,
+                        )
+                        await _reset_poll_client()
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+
+                if not isinstance(updates, dict) or updates.get("ok") is not True:
+                    consecutive_errors += 1
+                    logger.error(
+                        "Bot callback polling received invalid response",
+                        consecutive_errors=consecutive_errors,
+                    )
+                    if consecutive_errors >= 3:
+                        await _reset_poll_client()
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+
+                consecutive_errors = 0
+                backoff = 1.0
+                deduplicator.meta_set("last_bot_poll_ok_ts", str(clock.now_ist().timestamp()))
+
+                results = updates.get("result") or []
+                for up in results:
                     update_id = up.get("update_id", offset)
 
                     if "callback_query" in up:
@@ -136,12 +211,24 @@ async def bot_callback_poll() -> None:
                                     )
                     offset = max(offset, update_id + 1)
                     deduplicator.meta_set("telegram_bot_update_offset", str(offset))
-            await asyncio.sleep(0.2)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error("Bot callback polling error", error=str(e))
-            await asyncio.sleep(1)
+
+                if results:
+                    await asyncio.sleep(0.2)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                consecutive_errors += 1
+                logger.error(
+                    "Bot callback polling error",
+                    error=_scrub_err(e),
+                    consecutive_errors=consecutive_errors,
+                )
+                if consecutive_errors >= 3:
+                    await _reset_poll_client()
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+    finally:
+        await _reset_poll_client()
 
 
 async def run_briefing() -> None:
@@ -195,7 +282,6 @@ async def run_briefing() -> None:
 
 
 async def run_heartbeat() -> None:
-    import asyncio
     import time
 
     from src.utils import clock
@@ -205,18 +291,35 @@ async def run_heartbeat() -> None:
 
     while True:
         try:
+            now_ist_ts = clock.now_ist().timestamp()
             # 1. Local SQLite heartbeat: update every 60s so healthcheck verifies responsiveness
-            deduplicator.meta_set("last_heartbeat", str(clock.now_ist().timestamp()))
+            deduplicator.meta_set("last_heartbeat", str(now_ist_ts))
             logger.debug("Local heartbeat logged")
 
-            # 2. External Google Sheets heartbeat: Periodic (900s), isolated from local heartbeat
+            # 1b. Warn if bot polling heartbeat is stale
+            if settings.bot_token and settings.owner_chat_id:
+                last_poll_raw = deduplicator.meta_get("last_bot_poll_ok_ts")
+                if last_poll_raw:
+                    try:
+                        age = now_ist_ts - float(last_poll_raw)
+                        if age > 180:
+                            logger.warning("Bot polling heartbeat stale", age_s=round(age, 1))
+                    except (ValueError, TypeError):
+                        pass
+
+            # 2. External Google Sheets heartbeat: Periodic (900s), bounded & isolated
             now_ts = time.time()
             if now_ts - last_sheets_sync >= 900:
                 try:
                     from src.workspace.sheets_logger import sheets_logger
 
-                    await asyncio.to_thread(sheets_logger.log_heartbeat)
+                    await asyncio.wait_for(
+                        asyncio.to_thread(sheets_logger.log_heartbeat),
+                        timeout=20.0,
+                    )
                     last_sheets_sync = now_ts
+                except TimeoutError:
+                    logger.warning("Google Sheets heartbeat timed out", timeout_s=20)
                 except Exception as sheets_err:
                     logger.warning("Failed to log Google Sheets heartbeat", error=str(sheets_err))
 
@@ -298,19 +401,67 @@ async def _sleep_or_stop(stop: asyncio.Event, seconds: float) -> None:
         await asyncio.wait_for(stop.wait(), timeout=seconds)
 
 
-async def _listen(client, stop: asyncio.Event) -> None:
-    import asyncio
+async def _probe_client_liveness(
+    client,
+    stop: asyncio.Event,
+    interval: float = 1800.0,
+    probe_timeout: float = 15.0,
+) -> None:
+    while not stop.is_set():
+        await _sleep_or_stop(stop, interval)
+        if stop.is_set():
+            return
+        try:
+            is_conn_attr = getattr(client, "is_connected", True)
+            is_conn = is_conn_attr() if callable(is_conn_attr) else is_conn_attr
+            if not is_conn:
+                logger.warning("Telethon liveness probe detected disconnected client")
+                return
+            await asyncio.wait_for(client.get_me(), timeout=probe_timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as probe_err:
+            logger.warning(
+                "Telethon liveness probe failed; forcing reconnect",
+                error=str(probe_err),
+            )
+            if hasattr(client, "disconnect"):
+                with contextlib.suppress(Exception):
+                    res = client.disconnect()
+                    if asyncio.iscoroutine(res):
+                        await res
+            return
 
+
+async def _listen(
+    client,
+    stop: asyncio.Event,
+    *,
+    liveness_interval: float = 1800.0,
+    liveness_timeout: float = 15.0,
+) -> None:
     listen = asyncio.create_task(client.run_until_disconnected())
     waiter = asyncio.create_task(stop.wait())
+    tasks = [listen, waiter]
+    get_me = getattr(client, "get_me", None)
+    if callable(get_me) and inspect.iscoroutinefunction(get_me):
+        probe = asyncio.create_task(
+            _probe_client_liveness(
+                client,
+                stop,
+                interval=liveness_interval,
+                probe_timeout=liveness_timeout,
+            )
+        )
+        tasks.append(probe)
     try:
-        done, _ = await asyncio.wait({listen, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         if listen in done:
             listen.result()
     finally:
-        for t in (listen, waiter):
+        for t in tasks:
             t.cancel()
-        await asyncio.gather(listen, waiter, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def _watch_stop_file(stop_event: asyncio.Event) -> None:

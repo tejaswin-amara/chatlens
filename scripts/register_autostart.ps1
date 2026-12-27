@@ -1,5 +1,6 @@
 # ChatLens Enterprise SPARK PA Daemon Permanent 24/7 Autostart Manager
-# Registers the single ChatLens-PA-Daemon Windows Scheduled Task (AtLogOn + auto-restart)
+# Registers ChatLens-PA-Daemon (AtLogOn + Continuous + auto-restart) and
+# ChatLens-PA-HealthCheck (5-minute self-healing watchdog via scripts\watchdog.ps1),
 # and removes legacy triple-redundant autostart entries (VBS, HKCU Run, ChatLens-SPARK-Watchdog).
 
 [CmdletBinding()]
@@ -17,7 +18,9 @@ $ScriptDir = if ($PSScriptRoot) {
 }
 $RepoRoot = if ($ScriptDir) { Split-Path -Parent $ScriptDir } else { (Get-Location).Path }
 $ScriptPath = Join-Path $RepoRoot "scripts\run_daemon.ps1"
+$WatchdogPath = Join-Path $RepoRoot "scripts\watchdog.ps1"
 $TaskName = "ChatLens-PA-Daemon"
+$HealthTaskName = "ChatLens-PA-HealthCheck"
 
 # Legacy autostart entries cleaned up during install/uninstall
 $StartupFolder = [Environment]::GetFolderPath("Startup")
@@ -59,6 +62,14 @@ if ($Status) {
         Write-Host "  Scheduled Task ($TaskName) : $($TaskObj.State)" -ForegroundColor $(if ($TaskActive) { "Green" } else { "Red" })
     }
 
+    $HealthTaskObj = Get-ScheduledTask -TaskName $HealthTaskName -ErrorAction SilentlyContinue
+    if (-not $HealthTaskObj) {
+        Write-Host "  Scheduled Task ($HealthTaskName) : Not Installed" -ForegroundColor Gray
+    } else {
+        $HealthTaskActive = [bool]($HealthTaskObj.State -ne "Disabled")
+        Write-Host "  Scheduled Task ($HealthTaskName) : $($HealthTaskObj.State)" -ForegroundColor $(if ($HealthTaskActive) { "Green" } else { "Red" })
+    }
+
     $VbsExists = Test-Path $LegacyVbsPath
     $RegExists = [bool](Get-ItemProperty -Path $LegacyRegistryKey -Name $LegacyRegistryValueName -ErrorAction SilentlyContinue).$LegacyRegistryValueName
     $LegacyTaskExists = [bool](Get-ScheduledTask -TaskName $LegacyTaskName -ErrorAction SilentlyContinue)
@@ -80,6 +91,11 @@ if ($RemoveWatchdog) {
 
 if ($Uninstall) {
     Write-Host "[*] Removing ChatLens PA Daemon autostart..." -ForegroundColor Cyan
+    if (Get-ScheduledTask -TaskName $HealthTaskName -ErrorAction SilentlyContinue) {
+        Stop-ScheduledTask -TaskName $HealthTaskName -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName $HealthTaskName -Confirm:$false -ErrorAction SilentlyContinue
+        Write-Host "[+] Removed Scheduled Task ($HealthTaskName)." -ForegroundColor Green
+    }
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -100,8 +116,10 @@ Write-Host "==========================================================" -Foregro
 # 1. Remove any legacy triple-redundant autostart entries
 Remove-LegacyAutostart
 
-# 2. Register the single ChatLens-PA-Daemon Scheduled Task
-$ActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -LogToFile"
+# 2. Register ChatLens-PA-Daemon Scheduled Task with -Continuous supervisor loop
+# ponytail: local PC daemon pauses during Windows sleep; upgrade to Cloudflare Workers
+# webhook (@cloudflare/think/messengers/telegram) when sleep-independent 24/7 uptime is needed.
+$ActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ScriptPath`" -LogToFile -Continuous"
 $Action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $ActionArgs -WorkingDirectory $RepoRoot
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet `
@@ -113,9 +131,24 @@ $Settings = New-ScheduledTaskSettingsSet `
     -DontStopIfGoingOnBatteries
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-Write-Host "[+] Registered Windows Scheduled Task ($TaskName, AtLogOn, RestartCount=3, battery-safe)." -ForegroundColor Green
+Write-Host "[+] Registered Windows Scheduled Task ($TaskName, AtLogOn, Continuous, RestartCount=3, battery-safe)." -ForegroundColor Green
 
-# 3. Start the task now
+# 3. Register ChatLens-PA-HealthCheck (5-minute self-healing watchdog)
+$HealthActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$WatchdogPath`" -Quiet"
+$HealthAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $HealthActionArgs -WorkingDirectory $RepoRoot
+$HealthTriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
+    -RepetitionInterval (New-TimeSpan -Minutes 5)
+$HealthSettings = New-ScheduledTaskSettingsSet `
+    -MultipleInstances IgnoreNew `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 3) `
+    -StartWhenAvailable `
+    -AllowStartIfOnBatteries `
+    -DontStopIfGoingOnBatteries
+
+Register-ScheduledTask -TaskName $HealthTaskName -Action $HealthAction -Trigger $HealthTriggerRepeat -Settings $HealthSettings -Force | Out-Null
+Write-Host "[+] Registered Windows Scheduled Task ($HealthTaskName, every 5 min, battery-safe)." -ForegroundColor Green
+
+# 4. Start the daemon task now
 Write-Host "[*] Starting $TaskName..." -ForegroundColor Cyan
 Start-ScheduledTask -TaskName $TaskName
 
