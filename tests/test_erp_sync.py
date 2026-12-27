@@ -158,6 +158,7 @@ async def test_sync_once_baseline_populates_cache_without_spam(monkeypatch):
         ),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
         patch(
             "src.notify.bot.bot.send", side_effect=lambda text, **kw: dispatched_alerts.append(text)
         ),
@@ -211,6 +212,7 @@ async def test_sync_once_delta_triggers_alert(monkeypatch):
         ),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
         patch(
             "src.notify.bot.bot.send", side_effect=lambda text, **kw: dispatched_alerts.append(text)
         ),
@@ -260,6 +262,7 @@ async def test_sync_once_absence_delta_triggers_recovery_alert(monkeypatch):
         ),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
         patch(
             "src.notify.bot.bot.send", side_effect=lambda text, **kw: dispatched_alerts.append(text)
         ),
@@ -286,6 +289,7 @@ async def test_sync_once_network_timeout_leaves_cache_intact():
         ),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         result = await agent.sync_once(send_alerts=True)
         # Does not crash, records error
@@ -382,11 +386,12 @@ async def test_erp_sync_rate_pacing_400ms():
         patch("src.erp.client.klu_erp.get_attendance", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         await agent.sync_once(send_alerts=False)
-        # Exactly two 400ms sleeps between the three sequential ERP queries
-        # (attendance -> marks -> seating)
-        assert sleep_calls == [0.4, 0.4]
+        # Exactly three 400ms sleeps between the four sequential ERP queries
+        # (attendance -> marks -> seating -> timetable)
+        assert sleep_calls == [0.4, 0.4, 0.4]
 
 
 def test_is_daytime_academic_hours():
@@ -596,6 +601,11 @@ async def test_sync_once_emits_outbox_events(tmp_path, monkeypatch):
             new_callable=AsyncMock,
             return_value=[],
         ),
+        patch(
+            "src.erp.client.klu_erp.get_timetable",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
         patch("src.notify.bot.bot.send"),
     ):
         res = await agent.sync_once(send_alerts=False)
@@ -684,6 +694,7 @@ async def test_klu_erp_client_and_sync_once_detects_live_deltas():
         patch("src.erp.client.parse_attendance_records", return_value=new_att),
         patch("src.erp.client.parse_marks_records", return_value=new_marks),
         patch.object(klu_erp, "get_exam_seating", new=AsyncMock(return_value=[])),
+        patch.object(klu_erp, "get_timetable", new=AsyncMock(return_value=[])),
     ):
         res = await agent.sync_once(send_alerts=False)
         assert res["success"] is True
@@ -712,7 +723,216 @@ async def test_sync_once_all_stages_fail_sets_success_false():
             "src.erp.client.klu_erp.get_exam_seating",
             new=AsyncMock(side_effect=RuntimeError("seat down")),
         ),
+        patch(
+            "src.erp.client.klu_erp.get_timetable",
+            new=AsyncMock(side_effect=RuntimeError("tt down")),
+        ),
     ):
         res = await agent.sync_once(send_alerts=False)
         assert res["success"] is False
         assert "All ERP sync stages failed" in res["reason"]
+
+
+def test_slots_from_erp_records_mapping_and_invariants():
+    from src.timetable import Slot, slots_from_erp_records
+
+    fallback = [Slot(day="Mon", period=1, course="DLAC", room="OLD", faculty="Fallback Fac")]
+    records = [
+        {
+            "day": "Monday",
+            "period": 2,
+            "course_code": "25CS3112E",
+            "component": "L",
+            "section": "S-10",
+            "room": "K-301",
+        },
+        {
+            "day": "Mon",
+            "period": 6,  # Lunch break invariant — must be skipped
+            "course_code": "25CS3112E",
+            "component": "L",
+            "section": "S-10",
+            "room": "K-301",
+        },
+        {
+            "day": "Tuesday",
+            "period": 1,
+            "course_code": "25CS2206E",
+            "component": "P",
+            "section": "",
+            "room": "HC-01",
+        },
+        {
+            "day": "Wed",
+            "period": 3,
+            "course_code": "25CS2207E",
+            "component": "S",
+            "room": "K-309",
+        },
+        {
+            "day": "Thu",
+            "period": 4,
+            "course_code": "99NEW101",
+            "component": "T",
+            "room": "R-100",
+        },
+        {
+            "day": "Fri",
+            "period": 5,
+            "course_code": "25SP2108E",
+            "component": "V",
+            "room": "GROUND",
+        },
+        {
+            "day": "Sat",
+            "period": 7,
+            "course_code": "25UC0032E",
+            "component": "A",
+            "room": "C-101",
+        },
+    ]
+
+    slots = slots_from_erp_records(records, fallback_slots=fallback)
+    assert len(slots) == 6
+    assert all(s.period != 6 for s in slots)
+    assert (slots[0].day, slots[0].period, slots[0].course, slots[0].slot_type) == (
+        "Mon",
+        2,
+        "DLAC",
+        "Lecture",
+    )
+    assert slots[0].faculty == "Anitha Chekuri"
+    assert slots[1].slot_type == "Practical"
+    assert slots[1].section == "S-11"
+    assert slots[2].slot_type == "Skill"
+    assert (slots[3].course, slots[3].slot_type) == ("99NEW101", "Tutorial")
+    assert slots[4].slot_type == "VAC"
+    assert slots[5].slot_type == "Audit"
+
+
+def test_timetable_load_erp_overlay_only_for_default_path():
+    from src.timetable import clear_cache, load
+
+    clear_cache()
+    erp_rows = [
+        {
+            "day": "Mon",
+            "period": 1,
+            "course_code": "25CS3112E",
+            "component": "L",
+            "section": "S-10",
+            "room": "LIVE-999",
+        }
+    ]
+    prev = deduplicator.meta_get("erp_timetable_cache")
+    try:
+        deduplicator.meta_set("erp_timetable_cache", json.dumps(erp_rows))
+        clear_cache()
+
+        tt_default = load()
+        assert tt_default is not None
+        assert len(tt_default.slots) == 1
+        assert tt_default.slots[0].course == "DLAC"
+        assert tt_default.slots[0].room == "LIVE-999"
+
+        # Explicit path bypasses ERP runtime cache overlay
+        tt_explicit = load(path=settings.spark_timetable or "data/timetable_T04.toml")
+        assert tt_explicit is not None
+        assert all(s.room != "LIVE-999" for s in tt_explicit.slots)
+    finally:
+        deduplicator.meta_set("erp_timetable_cache", prev or "")
+        clear_cache()
+
+
+@pytest.mark.asyncio
+async def test_sync_once_timetable_deltas_clear_cache_and_alert():
+    agent = AcademicERPSyncAgent()
+    settings.owner_chat_id = 99999
+    settings.bot_token = "mock_token"
+
+    baseline = [
+        {
+            "day": "Mon",
+            "period": 1,
+            "course_code": "25CS3112E",
+            "component": "L",
+            "section": "S-10",
+            "room": "K-301",
+        },
+        {
+            "day": "Tue",
+            "period": 2,
+            "course_code": "25CS2206E",
+            "component": "S",
+            "section": "S-11",
+            "room": "K-314",
+        },
+    ]
+    updated = [
+        {
+            "day": "Mon",
+            "period": 1,
+            "course_code": "25CS3112E",
+            "component": "L",
+            "section": "S-10",
+            "room": "K-405",  # room changed
+        },
+        {
+            "day": "Wed",
+            "period": 3,
+            "course_code": "25CS2207E",
+            "component": "L",
+            "section": "S-10",
+            "room": "K-309",  # added
+        },
+    ]
+    deduplicator.meta_set("erp_timetable_cache", json.dumps(baseline))
+    dispatched: list[str] = []
+
+    with (
+        patch("src.erp.client.klu_erp.get_attendance", new=AsyncMock(return_value=[])),
+        patch("src.erp.client.klu_erp.get_marks", new=AsyncMock(return_value=[])),
+        patch("src.erp.client.klu_erp.get_exam_seating", new=AsyncMock(return_value=[])),
+        patch("src.erp.client.klu_erp.get_timetable", new=AsyncMock(return_value=updated)),
+        patch("src.erp.sync.clear_timetable_cache") as mock_clear,
+        patch("src.notify.bot.bot.send", side_effect=lambda text, **kw: dispatched.append(text)),
+    ):
+        res = await agent.sync_once(send_alerts=True)
+
+    assert res["success"] is True
+    assert res["timetable_deltas"] == 3  # changed Mon P1, removed Tue P2, added Wed P3
+    mock_clear.assert_called_once()
+    assert len(dispatched) == 1
+    alert = dispatched[0]
+    assert "Timetable Update Detected" in alert
+    assert "K-405" in alert
+    assert "K-309" in alert
+    # No literal backticks inside *...* tip line
+    assert "`/today`" not in alert
+    assert "`/tomorrow`" not in alert
+
+
+@pytest.mark.asyncio
+async def test_handle_bot_command_sync_with_timetable_delta_only():
+    from src.ingestion.handlers import handle_bot_command
+    from src.notify.bot import bot
+
+    settings.owner_chat_id = 12345
+    sent = []
+    mock_res = {
+        "success": True,
+        "attendance_deltas": 0,
+        "marks_deltas": 0,
+        "seating_deltas": 0,
+        "timetable_deltas": 1,
+    }
+    with (
+        patch(
+            "src.erp.sync.erp_sync_agent.sync_once", new_callable=AsyncMock, return_value=mock_res
+        ),
+        patch.object(bot, "send", side_effect=lambda text, **kw: sent.append(text)),
+    ):
+        await handle_bot_command({"chat": {"id": 12345}, "from": {"id": 12345}, "text": "/sync"})
+
+    assert len(sent) == 1
+    assert "No new deltas detected" not in sent[0]

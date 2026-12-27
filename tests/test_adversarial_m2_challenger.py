@@ -217,6 +217,7 @@ async def test_erp_sync_sequential_timing_enforces_400ms_delays():
         patch("src.erp.client.klu_erp.get_attendance", side_effect=mock_get_attendance),
         patch("src.erp.client.klu_erp.get_marks", side_effect=mock_get_marks),
         patch("src.erp.client.klu_erp.get_exam_seating", side_effect=mock_get_exam_seating),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         t0 = time.perf_counter()
         result = await agent.sync_once(send_alerts=False)
@@ -262,6 +263,7 @@ async def test_erp_sync_does_not_block_asyncio_event_loop():
         patch("src.erp.client.klu_erp.get_attendance", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         stop_evt = asyncio.Event()
         bg_task = asyncio.create_task(high_frequency_background_worker(stop_evt))
@@ -310,6 +312,7 @@ async def test_erp_sync_pacing_preserved_when_requests_fail_with_exceptions():
         patch("src.erp.client.klu_erp.get_attendance", side_effect=failing_attendance),
         patch("src.erp.client.klu_erp.get_marks", side_effect=mock_get_marks),
         patch("src.erp.client.klu_erp.get_exam_seating", side_effect=mock_get_exam_seating),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         result = await agent.sync_once(send_alerts=False)
 
@@ -349,6 +352,7 @@ async def test_erp_sync_cancellation_propagates_cleanly():
         patch("src.erp.client.klu_erp.get_attendance", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_marks", new_callable=AsyncMock, return_value=[]),
         patch("src.erp.client.klu_erp.get_exam_seating", new_callable=AsyncMock, return_value=[]),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
     ):
         task = asyncio.create_task(agent.sync_once(send_alerts=False))
         # Give it 50ms to finish attendance and enter the first 400ms sleep
@@ -435,6 +439,7 @@ async def test_erp_sync_five_concurrent_sync_runs():
         patch("src.erp.client.klu_erp.get_attendance", side_effect=mock_fetch),
         patch("src.erp.client.klu_erp.get_marks", side_effect=mock_fetch),
         patch("src.erp.client.klu_erp.get_exam_seating", side_effect=mock_fetch),
+        patch("src.erp.client.klu_erp.get_timetable", side_effect=mock_fetch),
     ):
         t0 = time.perf_counter()
         results = await asyncio.gather(*[agent.sync_once(send_alerts=False) for _ in range(5)])
@@ -499,6 +504,7 @@ async def test_erp_sync_pacing_preserved_with_active_deltas_and_alerts():
         patch("src.erp.client.klu_erp.get_attendance", side_effect=tracked_att),
         patch("src.erp.client.klu_erp.get_marks", side_effect=tracked_marks),
         patch("src.erp.client.klu_erp.get_exam_seating", side_effect=tracked_seating),
+        patch("src.erp.client.klu_erp.get_timetable", new_callable=AsyncMock, return_value=[]),
         patch.object(agent, "_dispatch_alert", side_effect=mock_dispatch),
     ):
         res = await agent.sync_once(send_alerts=True)

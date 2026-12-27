@@ -1351,7 +1351,8 @@ async def handle_bot_command(msg: dict) -> None:
             att_d = res.get("attendance_deltas", 0)
             marks_d = res.get("marks_deltas", 0)
             seat_d = res.get("seating_deltas", 0)
-            if att_d == 0 and marks_d == 0 and seat_d == 0:
+            tt_d = res.get("timetable_deltas", 0)
+            if att_d == 0 and marks_d == 0 and seat_d == 0 and tt_d == 0:
                 await asyncio.to_thread(
                     bot.send,
                     "✅ **ERP Sync Complete**\n"
