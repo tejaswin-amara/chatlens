@@ -543,7 +543,11 @@ class KLUERPClient:
         return []
 
     async def get_timetable(
-        self, academic_year: str = "29", semester_id: str = "2"
+        self,
+        academic_year: str = "29",
+        semester_id: str = "2",
+        *,
+        update_cache: bool = True,
     ) -> list[dict[str, Any]]:
         """Scrapes and returns official weekly timetable matrix from KLU ERP."""
         try:
@@ -558,7 +562,8 @@ class KLUERPClient:
             html = await self.fetch_page(tt_url)
             records = parse_timetable_records(html)
             if records:
-                deduplicator.meta_set("erp_timetable_cache", json.dumps(records))
+                if update_cache:
+                    deduplicator.meta_set("erp_timetable_cache", json.dumps(records))
                 return records
         except Exception as e:
             logger.error("Failed to query ERP timetable", error=str(e))

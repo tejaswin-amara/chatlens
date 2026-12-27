@@ -1,9 +1,10 @@
+import json
 import os
 import re
 import time
 import tomllib
 from datetime import date, datetime
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from src.config import settings
 from src.utils import clock
@@ -12,9 +13,38 @@ DEFAULT_TIMETABLE_PATH = "data/timetable_T04.toml"
 
 # Cache entries store (last_stat_monotonic, file_mtime, Timetable)
 _TIMETABLE_CACHE: dict[str, tuple[float, float, "Timetable"]] = {}
+_TIMETABLE_ERP_SIG: dict[str, str] = {}
 _MTIME_CHECK_INTERVAL_SEC = 0.02
 
 _DAY_MAP = {0: "Mon", 1: "Tue", 2: "Wed", 3: "Thu", 4: "Fri", 5: "Sat", 6: "Sun"}
+_DAY_ORDER = {d: i for i, d in _DAY_MAP.items()}
+_DAY_FULL_TO_ABBR = {
+    "mon": "Mon",
+    "monday": "Mon",
+    "tue": "Tue",
+    "tues": "Tue",
+    "tuesday": "Tue",
+    "wed": "Wed",
+    "wednesday": "Wed",
+    "thu": "Thu",
+    "thur": "Thu",
+    "thurs": "Thu",
+    "thursday": "Thu",
+    "fri": "Fri",
+    "friday": "Fri",
+    "sat": "Sat",
+    "saturday": "Sat",
+    "sun": "Sun",
+    "sunday": "Sun",
+}
+_COMPONENT_TO_SLOT_TYPE = {
+    "L": "Lecture",
+    "P": "Practical",
+    "S": "Skill",
+    "T": "Tutorial",
+    "V": "VAC",
+    "A": "Audit",
+}
 _COURSE_ALIASES = {
     "SDG": "ISDG",
     "ISDG": "SDG",
@@ -57,6 +87,7 @@ _TT_PERIOD_START_MINS = {
 def clear_cache() -> None:
     """Clear in-memory L1 LRU timetable cache."""
     _TIMETABLE_CACHE.clear()
+    _TIMETABLE_ERP_SIG.clear()
 
 
 COURSE_INFO: dict[str, tuple[str, str]] = {
@@ -230,15 +261,107 @@ class Timetable(NamedTuple):
         return self.meta.sample
 
 
+def slots_from_erp_records(
+    records: list[dict[str, Any]],
+    fallback_slots: list[Slot] | None = None,
+) -> list[Slot]:
+    """Convert cached KLU ERP timetable rows into sorted Slot objects."""
+    code_to_key: dict[str, str] = {}
+    code_to_meta: dict[str, CourseMetadata] = {}
+    for key, meta in T05_COURSE_METADATA.items():
+        code_u = meta.code.upper()
+        code_to_key.setdefault(code_u, key)
+        code_to_meta.setdefault(code_u, meta)
+    for key, (code, _) in COURSE_INFO.items():
+        code_to_key.setdefault(code.upper(), key)
+
+    fb_by_course: dict[str, Slot] = {}
+    if fallback_slots:
+        for s in fallback_slots:
+            fb_by_course.setdefault(s.course.upper(), s)
+
+    slots: list[Slot] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        day = _DAY_FULL_TO_ABBR.get(str(rec.get("day") or "").strip().lower(), "")
+        if not day:
+            continue
+        try:
+            period = int(rec.get("period") or 0)
+        except (TypeError, ValueError):
+            continue
+        if period <= 0 or period == 6:
+            continue
+
+        raw_code = str(rec.get("course_code") or "").strip().upper()
+        if not raw_code:
+            continue
+        course_key = code_to_key.get(raw_code, raw_code)
+        meta = code_to_meta.get(raw_code)
+        fb = fb_by_course.get(course_key.upper())
+
+        comp = str(rec.get("component") or "").strip().upper()[:1]
+        slot_type = _COMPONENT_TO_SLOT_TYPE.get(comp, "Lecture")
+        room = str(rec.get("room") or "").strip() or (fb.room if fb else "")
+        section = (
+            str(rec.get("section") or "").strip()
+            or (meta.section if meta else None)
+            or (fb.section if fb else None)
+        )
+        faculty = (meta.faculty if meta and meta.faculty else "") or (fb.faculty if fb else "")
+
+        slots.append(
+            Slot(
+                day=day,
+                period=period,
+                course=course_key,
+                room=room,
+                faculty=faculty,
+                section=section,
+                slot_type=slot_type,
+            )
+        )
+
+    slots.sort(key=lambda s: (_DAY_ORDER.get(s.day, 99), s.period, s.course))
+    return slots
+
+
+def _read_erp_timetable_cache() -> tuple[str, list[dict[str, Any]] | None]:
+    """Read raw ERP timetable cache signature and parsed records from spark.db."""
+    try:
+        from src.utils.deduplication import deduplicator
+
+        raw = deduplicator.meta_get("erp_timetable_cache") or ""
+        if not raw:
+            return "", None
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list) or not parsed:
+            return raw, None
+        return raw, parsed
+    except Exception:
+        return "", None
+
+
 def load(path: str | None = None) -> Timetable | None:
+    use_erp_overlay = path is None
     target_path = path or settings.spark_timetable or DEFAULT_TIMETABLE_PATH
     data = None
     actual_path = target_path
 
-    # L1 Cache lookup keyed by path, rate-limiting stat() calls by 20ms
+    erp_sig = ""
+    erp_records: list[dict[str, Any]] | None = None
+    if use_erp_overlay:
+        erp_sig, erp_records = _read_erp_timetable_cache()
+
+    cache_key = f"{target_path}::erp" if use_erp_overlay else target_path
+
+    # L1 Cache lookup keyed by path + overlay mode, rate-limiting stat() calls by 20ms
     if not hasattr(open, "assert_called"):
-        cached = _TIMETABLE_CACHE.get(target_path)
-        if cached is not None:
+        cached = _TIMETABLE_CACHE.get(cache_key)
+        if cached is not None and (
+            not use_erp_overlay or _TIMETABLE_ERP_SIG.get(cache_key, "") == erp_sig
+        ):
             last_check, cached_mtime, cached_tt = cached
             now_mono = time.monotonic()
             if now_mono - last_check < _MTIME_CHECK_INTERVAL_SEC:
@@ -246,7 +369,7 @@ def load(path: str | None = None) -> Timetable | None:
             try:
                 current_mtime = os.path.getmtime(target_path)
                 if cached_mtime == current_mtime:
-                    _TIMETABLE_CACHE[target_path] = (now_mono, cached_mtime, cached_tt)
+                    _TIMETABLE_CACHE[cache_key] = (now_mono, cached_mtime, cached_tt)
                     return cached_tt
             except (FileNotFoundError, OSError):
                 pass
@@ -295,13 +418,21 @@ def load(path: str | None = None) -> Timetable | None:
             )
         )
 
+    if use_erp_overlay and erp_records:
+        erp_slots = slots_from_erp_records(erp_records, fallback_slots=slots)
+        if erp_slots:
+            slots = erp_slots
+
     tt = Timetable(meta=meta, slots=slots, path=actual_path)
     try:
         file_mtime = os.path.getmtime(actual_path)
         now_mono = time.monotonic()
-        _TIMETABLE_CACHE[actual_path] = (now_mono, file_mtime, tt)
-        if target_path != actual_path:
-            _TIMETABLE_CACHE[target_path] = (now_mono, file_mtime, tt)
+        actual_cache_key = f"{actual_path}::erp" if use_erp_overlay else actual_path
+        _TIMETABLE_CACHE[actual_cache_key] = (now_mono, file_mtime, tt)
+        _TIMETABLE_ERP_SIG[actual_cache_key] = erp_sig if use_erp_overlay else ""
+        if cache_key != actual_cache_key:
+            _TIMETABLE_CACHE[cache_key] = (now_mono, file_mtime, tt)
+            _TIMETABLE_ERP_SIG[cache_key] = erp_sig if use_erp_overlay else ""
     except OSError:
         pass
     return tt

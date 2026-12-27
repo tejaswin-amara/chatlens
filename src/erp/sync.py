@@ -15,7 +15,8 @@ from src.config import settings
 from src.erp.client import klu_erp
 from src.erp.scrapers import compute_remaining_classes
 from src.formatting.markdown_safety import sanitize_markdown
-from src.timetable import T05_COURSE_METADATA
+from src.timetable import _DAY_FULL_TO_ABBR, T05_COURSE_METADATA
+from src.timetable import clear_cache as clear_timetable_cache
 from src.utils import clock
 from src.utils.deduplication import deduplicator
 from src.utils.logging import get_logger
@@ -287,6 +288,7 @@ class AcademicERPSyncAgent:
             "attendance_deltas": 0,
             "marks_deltas": 0,
             "seating_deltas": 0,
+            "timetable_deltas": 0,
         }
 
         # 1. Attendance Scraping & Delta Detection
@@ -393,10 +395,60 @@ class AcademicERPSyncAgent:
             logger.warning("Exam seating sync cycle failed", error=str(seat_err))
             sync_result["seating_error"] = str(seat_err)
 
+        # 400ms rate-limit spacing between sequential ERP requests
+        await asyncio.sleep(0.4)
+
+        # 4. Live Weekly Timetable Sync & Delta Detection
+        try:
+            tt_records = await klu_erp.get_timetable(
+                academic_year=self.academic_year,
+                semester_id=self.semester_id,
+                update_cache=False,
+            )
+            if tt_records:
+                tt_deltas, changed = self._detect_timetable_deltas(tt_records)
+                sync_result["timetable_deltas"] = len(tt_deltas)
+                if changed:
+                    deduplicator.meta_set("erp_timetable_cache", json.dumps(tt_records))
+                    clear_timetable_cache()
+                deduplicator.meta_set("last_timetable_sync_ts", str(now_dt.timestamp()))
+
+                if tt_deltas:
+                    try:
+                        deduplicator.add_outbox_event(
+                            event_type="erp.timetable_update",
+                            payload={
+                                "timestamp": now_dt.isoformat(),
+                                "term": self.term_label,
+                                "academic_year": self.academic_year,
+                                "semester_id": self.semester_id,
+                                "deltas_count": len(tt_deltas),
+                                "deltas": tt_deltas,
+                            },
+                        )
+                        logger.info(
+                            "Emitted erp.timetable_update outbox event",
+                            count=len(tt_deltas),
+                        )
+                    except Exception as outbox_err:
+                        logger.warning(
+                            "Failed to emit timetable outbox event",
+                            error=str(outbox_err),
+                        )
+
+                    if send_alerts:
+                        alert_text = self._format_timetable_delta_alert(tt_deltas, now_dt)
+                        await self._dispatch_alert(alert_text)
+                        logger.info("Timetable deltas dispatched", count=len(tt_deltas))
+        except Exception as tt_err:
+            logger.warning("Timetable sync cycle failed", error=str(tt_err))
+            sync_result["timetable_error"] = str(tt_err)
+
         if (
             "attendance_error" in sync_result
             and "marks_error" in sync_result
             and "seating_error" in sync_result
+            and "timetable_error" in sync_result
         ):
             sync_result["success"] = False
             sync_result["reason"] = "All ERP sync stages failed"
@@ -502,6 +554,144 @@ class AcademicERPSyncAgent:
         if new_seats:
             deduplicator.meta_set("erp_exam_seating_cache", json.dumps(current_seating))
         return new_seats
+
+    @staticmethod
+    def _normalize_tt_tuple(rec: dict[str, Any]) -> tuple[str, int, str, str, str, str] | None:
+        if not isinstance(rec, dict):
+            return None
+        day = _DAY_FULL_TO_ABBR.get(str(rec.get("day") or "").strip().lower(), "")
+        if not day:
+            return None
+        try:
+            period = int(rec.get("period") or 0)
+        except (TypeError, ValueError):
+            return None
+        if period <= 0 or period == 6:
+            return None
+        course_code = str(rec.get("course_code") or "").strip().upper()
+        if not course_code:
+            return None
+        return (
+            day,
+            period,
+            course_code,
+            str(rec.get("component") or "").strip().upper(),
+            str(rec.get("section") or "").strip(),
+            str(rec.get("room") or "").strip(),
+        )
+
+    def _detect_timetable_deltas(
+        self, current_records: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Compare scraped weekly timetable rows against cached baseline.
+
+        Returns (deltas, changed) where changed=True signals cache refresh & clear_cache().
+        """
+        cached_raw = deduplicator.meta_get("erp_timetable_cache")
+        if not cached_raw:
+            logger.info("Baseline timetable cache populated", count=len(current_records))
+            return [], True
+
+        try:
+            cached_list = json.loads(cached_raw)
+            if not isinstance(cached_list, list) or not cached_list:
+                return [], True
+            prev_set = {t for r in cached_list if (t := self._normalize_tt_tuple(r)) is not None}
+        except Exception:
+            return [], True
+
+        curr_set = {t for r in current_records if (t := self._normalize_tt_tuple(r)) is not None}
+        if curr_set == prev_set:
+            return [], False
+
+        removed = prev_set - curr_set
+        added = curr_set - prev_set
+
+        # Pair same (day, period) changes as "changed" when room/course/component shifted
+        rem_by_slot: dict[tuple[str, int], list[tuple[str, int, str, str, str, str]]] = {}
+        add_by_slot: dict[tuple[str, int], list[tuple[str, int, str, str, str, str]]] = {}
+        for item in sorted(removed):
+            rem_by_slot.setdefault((item[0], item[1]), []).append(item)
+        for item in sorted(added):
+            add_by_slot.setdefault((item[0], item[1]), []).append(item)
+
+        deltas: list[dict[str, Any]] = []
+        for slot_key in sorted(set(rem_by_slot) | set(add_by_slot)):
+            rem_items = rem_by_slot.get(slot_key, [])
+            add_items = add_by_slot.get(slot_key, [])
+            while rem_items and add_items:
+                old = rem_items.pop(0)
+                new = add_items.pop(0)
+                deltas.append(
+                    {
+                        "action": "changed",
+                        "day": new[0],
+                        "period": new[1],
+                        "course_code": new[2],
+                        "component": new[3],
+                        "section": new[4],
+                        "room": new[5],
+                        "old_course_code": old[2],
+                        "old_room": old[5],
+                    }
+                )
+            for item in add_items:
+                deltas.append(
+                    {
+                        "action": "added",
+                        "day": item[0],
+                        "period": item[1],
+                        "course_code": item[2],
+                        "component": item[3],
+                        "section": item[4],
+                        "room": item[5],
+                    }
+                )
+            for item in rem_items:
+                deltas.append(
+                    {
+                        "action": "removed",
+                        "day": item[0],
+                        "period": item[1],
+                        "course_code": item[2],
+                        "component": item[3],
+                        "section": item[4],
+                        "room": item[5],
+                    }
+                )
+        return deltas, True
+
+    def _format_timetable_delta_alert(self, deltas: list[dict[str, Any]], now_dt: datetime) -> str:
+        code_to_key = {m.code.upper(): k for k, m in T05_COURSE_METADATA.items()}
+        lines = [
+            "🗓️ **Timetable Update Detected (KL ERP — Y25 T05)**",
+            f"🕒 *Crawl Timestamp: {now_dt.strftime('%d %b %Y, %I:%M %p')} IST*",
+            "",
+        ]
+        for d in deltas[:20]:
+            action = d.get("action", "changed")
+            day = d.get("day", "")
+            period = d.get("period", "")
+            code = d.get("course_code", "")
+            label = code_to_key.get(code.upper(), code)
+            room = d.get("room", "") or "TBD"
+            if action == "added":
+                lines.append(f"• 🟢 **Added:** {day} P{period} — **{label}** (`{room}`)")
+            elif action == "removed":
+                lines.append(f"• 🔴 **Removed:** {day} P{period} — **{label}** (`{room}`)")
+            else:
+                old_code = d.get("old_course_code", code)
+                old_label = code_to_key.get(old_code.upper(), old_code)
+                old_room = d.get("old_room", "") or "TBD"
+                lines.append(
+                    f"• 🟡 **Changed:** {day} P{period} — "
+                    f"{old_label} ({old_room}) → **{label}** ({room})"
+                )
+        if len(deltas) > 20:
+            lines.append(f"• …and {len(deltas) - 20} more slot change(s)")
+        lines.append("")
+        lines.append("💡 *Live schedule updated. Type /today or /tomorrow to view.*")
+        return sanitize_markdown("\n".join(lines))
 
     def _format_marks_delta_alert(self, marks: list[dict[str, Any]], now_dt: datetime) -> str:
         lines = [
