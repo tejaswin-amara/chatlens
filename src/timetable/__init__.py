@@ -298,7 +298,7 @@ def slots_from_erp_records(
         if not raw_code:
             continue
         course_key = code_to_key.get(raw_code, raw_code)
-        meta = code_to_meta.get(raw_code)
+        course_meta = code_to_meta.get(raw_code)
         fb = fb_by_course.get(course_key.upper())
 
         comp = str(rec.get("component") or "").strip().upper()[:1]
@@ -306,10 +306,12 @@ def slots_from_erp_records(
         room = str(rec.get("room") or "").strip() or (fb.room if fb else "")
         section = (
             str(rec.get("section") or "").strip()
-            or (meta.section if meta else None)
+            or (course_meta.section if course_meta else None)
             or (fb.section if fb else None)
         )
-        faculty = (meta.faculty if meta and meta.faculty else "") or (fb.faculty if fb else "")
+        faculty = (course_meta.faculty if course_meta and course_meta.faculty else "") or (
+            fb.faculty if fb else ""
+        )
 
         slots.append(
             Slot(
