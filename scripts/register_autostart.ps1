@@ -138,6 +138,7 @@ $HealthActionArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Fil
 $HealthAction = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $HealthActionArgs -WorkingDirectory $RepoRoot
 $HealthTriggerRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2) `
     -RepetitionInterval (New-TimeSpan -Minutes 5)
+$HealthTriggerRepeat.Repetition.StopAtDurationEnd = $false
 $HealthSettings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 3) `
@@ -148,7 +149,11 @@ $HealthSettings = New-ScheduledTaskSettingsSet `
 Register-ScheduledTask -TaskName $HealthTaskName -Action $HealthAction -Trigger $HealthTriggerRepeat -Settings $HealthSettings -Force | Out-Null
 Write-Host "[+] Registered Windows Scheduled Task ($HealthTaskName, every 5 min, battery-safe)." -ForegroundColor Green
 
-# 4. Start the daemon task now
+# 4. Clear any stale halt2 sentinel and start the daemon task now
+$Halt2File = Join-Path $RepoRoot "logs\spark_daemon.halt2"
+if (Test-Path $Halt2File) {
+    Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
+}
 Write-Host "[*] Starting $TaskName..." -ForegroundColor Cyan
 Start-ScheduledTask -TaskName $TaskName
 

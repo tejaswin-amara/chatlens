@@ -24,6 +24,7 @@ from src.ingestion.handlers import catch_up_chats, register_handlers
 from src.ingestion.telegram_client import create_telegram_client
 from src.utils.logging import (
     _is_safe_http_endpoint,
+    _redact_str,
     capture_cron_checkin,
     configure_logging,
     get_logger,
@@ -60,7 +61,7 @@ async def _hydrate_cloud_state() -> None:
         applied = await asyncio.to_thread(deduplicator.import_cloud_snapshot, payload)
         logger.info("Hydrated SPARK state from cloud snapshot", entries=applied)
     except Exception as exc:
-        logger.warning("Cloud state hydration skipped", error=str(exc))
+        logger.warning("Cloud state hydration skipped", error=_redact_str(str(exc)))
 
 
 async def _sync_cloud_state() -> None:
@@ -75,7 +76,7 @@ async def _sync_cloud_state() -> None:
             resp = await client.put(url, json=snapshot, headers=_cloud_sync_headers())
             resp.raise_for_status()
     except Exception as exc:
-        logger.warning("Cloud state sync failed", error=str(exc))
+        logger.warning("Cloud state sync failed", error=_redact_str(str(exc)))
 
 
 def build_healthz_payload(started_monotonic: float) -> tuple[int, dict[str, object]]:
@@ -409,6 +410,8 @@ async def run_briefing() -> None:
         max_retries = 3
         backoff_sec = 300
         for retry in range(max_retries):
+            started_mono = asyncio.get_running_loop().time()
+            checkin_id = capture_cron_checkin("daily-briefing", "in_progress")
             try:
                 inputs = await fetch_briefing_inputs()
                 text = build_briefing(clock.now_ist(), *inputs)
@@ -417,7 +420,13 @@ async def run_briefing() -> None:
                         await asyncio.to_thread(bot.send, text)
                         _mark_sent_today(today_str)
                         await asyncio.to_thread(deduplicator.prune_expired)
-                        capture_cron_checkin("daily-briefing", "ok")
+                        elapsed = max(0.0, asyncio.get_running_loop().time() - started_mono)
+                        capture_cron_checkin(
+                            "daily-briefing",
+                            "ok",
+                            check_in_id=checkin_id,
+                            duration=elapsed,
+                        )
                         logger.info("Daily briefing dispatched and database pruned")
                         break
                     except Exception as send_err:
@@ -429,7 +438,13 @@ async def run_briefing() -> None:
                 raise
             except Exception as e:
                 logger.error("Failed to build or send briefing", error=str(e), retry=retry)
-                capture_cron_checkin("daily-briefing", "error")
+                elapsed = max(0.0, asyncio.get_running_loop().time() - started_mono)
+                capture_cron_checkin(
+                    "daily-briefing",
+                    "error",
+                    check_in_id=checkin_id,
+                    duration=elapsed,
+                )
                 if retry < max_retries - 1:
                     await asyncio.sleep(backoff_sec)
 
@@ -463,6 +478,7 @@ async def run_heartbeat() -> None:
             # 2. External Google Sheets heartbeat, Sentry Cron & cloud sync (900s)
             now_ts = time.time()
             if now_ts - last_sheets_sync >= 900:
+                last_sheets_sync = now_ts
                 try:
                     from src.workspace.sheets_logger import sheets_logger
 
@@ -470,7 +486,6 @@ async def run_heartbeat() -> None:
                         asyncio.to_thread(sheets_logger.log_heartbeat),
                         timeout=20.0,
                     )
-                    last_sheets_sync = now_ts
                 except TimeoutError:
                     logger.warning("Google Sheets heartbeat timed out", timeout_s=20)
                 except Exception as sheets_err:
