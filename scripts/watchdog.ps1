@@ -1,7 +1,7 @@
 # ChatLens SPARK 24/7 Autonomous Watchdog & Health Guardian
-# Periodically executed by Windows Task Scheduler (every 2 minutes)
-# Inspects daemon process, database integrity, and heartbeat freshness.
-# Automatically resurrects the daemon if terminated, crashed, or missing.
+# Periodically executed by Windows Task Scheduler (ChatLens-PA-HealthCheck, every 5 minutes)
+# Inspects daemon process, database integrity, and heartbeat/poll freshness.
+# Automatically resurrects the daemon via ChatLens-PA-Daemon (or -Background fallback).
 
 [CmdletBinding()]
 param(
@@ -65,8 +65,14 @@ $LogMsg | Out-File -FilePath $LogFile -Append -Encoding utf8
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -Stop 2>&1 | Out-Null
 Start-Sleep -Seconds 1
 
-# Relaunch in background with continuous supervisor
-& powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -Background
+# Relaunch via ChatLens-PA-Daemon Scheduled Task so Task Scheduler stays the single process owner
+$TaskName = "ChatLens-PA-Daemon"
+$DaemonTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($DaemonTask -and $DaemonTask.State -ne "Disabled") {
+    Start-ScheduledTask -TaskName $TaskName
+} else {
+    & powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -Background
+}
 
 Start-Sleep -Seconds 3
 $VerifyOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -Status

@@ -28,5 +28,14 @@ def create_telegram_client() -> TelegramClient:
         else str(settings.telegram_api_hash)
     )
     session = StringSession(raw_session)
-    client = TelegramClient(session, settings.telegram_api_id, raw_hash)
+    client = TelegramClient(
+        session,
+        settings.telegram_api_id,
+        raw_hash,
+        auto_reconnect=True,
+        connection_retries=5,
+        retry_delay=5,
+        request_retries=5,
+        timeout=15,
+    )
     return client

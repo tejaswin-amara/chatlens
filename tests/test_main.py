@@ -234,19 +234,20 @@ async def test_daemon_startup_notification_sample(mock_valid_settings):
 @pytest.mark.asyncio
 async def test_bot_callback_poll_undo_routing(mock_valid_settings):
     with (
-        patch("src.notify.bot.bot.get_updates") as mock_updates,
+        patch("src.notify.bot.bot.get_updates_async", new_callable=AsyncMock) as mock_updates,
         patch("src.ingestion.handlers.handle_undo_command", new_callable=AsyncMock) as mock_undo,
     ):
         mock_valid_settings.spark_mode = "live"
         mock_updates.side_effect = [
             {
+                "ok": True,
                 "result": [
                     {"update_id": 1, "message": {"text": "/undo", "from": {"id": 99999}}},
                     {
                         "update_id": 2,
                         "message": {"text": "/undo now", "from": {"id": 12345}},
                     },
-                ]
+                ],
             },
             asyncio.CancelledError(),
         ]
@@ -259,7 +260,7 @@ async def test_bot_callback_poll_undo_routing(mock_valid_settings):
 
 @pytest.mark.asyncio
 async def test_bot_callback_poll_no_token_returns_immediately(mock_valid_settings):
-    with patch("src.notify.bot.bot.get_updates") as mock_get:
+    with patch("src.notify.bot.bot.get_updates_async", new_callable=AsyncMock) as mock_get:
         mock_valid_settings.bot_token = None
         await guard(bot_callback_poll())
         mock_get.assert_not_called()
@@ -270,18 +271,19 @@ async def test_bot_callback_poll_runs_in_dry_mode(mock_valid_settings):
     with (
         patch("src.notify.bot.bot.delete_webhook") as mock_del_wh,
         patch("src.notify.bot.bot.set_my_commands") as mock_set_cmds,
-        patch("src.notify.bot.bot.get_updates") as mock_get,
+        patch("src.notify.bot.bot.get_updates_async", new_callable=AsyncMock) as mock_get,
         patch("src.ingestion.handlers.handle_bot_command", new_callable=AsyncMock) as mock_cmd,
     ):
         mock_valid_settings.spark_mode = "dry"
         mock_get.side_effect = [
             {
+                "ok": True,
                 "result": [
                     {
                         "update_id": 1,
                         "message": {"text": "/today", "from": {"id": 12345}},
                     }
-                ]
+                ],
             },
             asyncio.CancelledError(),
         ]
@@ -448,7 +450,7 @@ async def test_bot_callback_poll_commits_offset_after_handler_completion(mock_va
     with (
         patch("src.notify.bot.bot.delete_webhook"),
         patch("src.notify.bot.bot.set_my_commands"),
-        patch("src.notify.bot.bot.get_updates") as mock_get,
+        patch("src.notify.bot.bot.get_updates_async", new_callable=AsyncMock) as mock_get,
         patch(
             "src.ingestion.handlers.handle_bot_command",
             new=AsyncMock(side_effect=RuntimeError("handler boom")),
@@ -456,9 +458,126 @@ async def test_bot_callback_poll_commits_offset_after_handler_completion(mock_va
         patch("src.notify.bot.bot.send"),
     ):
         mock_get.side_effect = [
-            {"result": [{"update_id": 42, "message": {"text": "/today", "from": {"id": 12345}}}]},
+            {
+                "ok": True,
+                "result": [{"update_id": 42, "message": {"text": "/today", "from": {"id": 12345}}}],
+            },
             asyncio.CancelledError(),
         ]
         with pytest.raises(asyncio.CancelledError):
             await guard(bot_callback_poll())
         assert deduplicator.meta_get("telegram_bot_update_offset") == "43"
+
+
+@pytest.mark.asyncio
+async def test_bot_callback_poll_resets_client_on_timeouts_and_tracks_poll_ts(
+    mock_valid_settings,
+):
+    from src.utils.deduplication import deduplicator
+
+    client1 = MagicMock()
+    client1.aclose = AsyncMock()
+    client2 = MagicMock()
+    client2.aclose = AsyncMock()
+
+    orig_to_thread = asyncio.to_thread
+    to_thread_funcs = []
+
+    async def spy_to_thread(fn, *args, **kwargs):
+        to_thread_funcs.append(getattr(fn, "__name__", repr(fn)))
+        return await orig_to_thread(fn, *args, **kwargs)
+
+    deduplicator.meta_set("last_bot_poll_ok_ts", "")
+    with (
+        patch("src.notify.bot.bot.delete_webhook"),
+        patch("src.notify.bot.bot.set_my_commands"),
+        patch("src.notify.bot.bot.create_poll_client", side_effect=[client1, client2]) as mock_mk,
+        patch("src.notify.bot.bot.get_updates_async", new_callable=AsyncMock) as mock_get,
+        patch("src.main.asyncio.to_thread", side_effect=spy_to_thread),
+        patch("src.main.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        mock_get.side_effect = [
+            {"ok": True, "result": []},
+            TimeoutError("t1"),
+            TimeoutError("t2"),
+            TimeoutError("t3"),
+            asyncio.CancelledError(),
+        ]
+        with pytest.raises(asyncio.CancelledError):
+            await guard(bot_callback_poll())
+
+    assert not any("get_updates" in name for name in to_thread_funcs)
+    poll_ts = deduplicator.meta_get("last_bot_poll_ok_ts")
+    assert poll_ts is not None
+    assert float(poll_ts) > 0
+    assert mock_mk.call_count == 2
+    client1.aclose.assert_awaited_once()
+    client2.aclose.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_recovers_from_sheets_timeout(mock_valid_settings):
+    async def _timeout_wait_for(coro, *args, **kwargs):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        wait_timeout = args[0] if args else kwargs.get("timeout")
+        assert wait_timeout == 20.0
+        raise TimeoutError("sheets hung")
+
+    with (
+        patch("src.workspace.sheets_logger.sheets_logger.log_heartbeat") as mock_hb,
+        patch("src.main.asyncio.wait_for", side_effect=_timeout_wait_for),
+        patch("src.main.logger.warning") as mock_warn,
+        patch("src.main.asyncio.sleep", side_effect=asyncio.CancelledError) as mock_sleep,
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await run_heartbeat()
+
+    mock_hb.assert_not_called()
+    mock_sleep.assert_called_once_with(60)
+    assert any(
+        call.args and "Google Sheets heartbeat timed out" in call.args[0]
+        for call in mock_warn.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_warns_when_bot_poll_stale(mock_valid_settings):
+    from src.utils import clock
+    from src.utils.deduplication import deduplicator
+
+    stale_ts = str(clock.now_ist().timestamp() - 300)
+    deduplicator.meta_set("last_bot_poll_ok_ts", stale_ts)
+    with (
+        patch("src.workspace.sheets_logger.sheets_logger.log_heartbeat"),
+        patch("src.main.logger.warning") as mock_warn,
+        patch("src.main.asyncio.sleep", side_effect=asyncio.CancelledError),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await guard(run_heartbeat())
+
+    assert any(
+        call.args and "Bot polling heartbeat stale" in call.args[0]
+        for call in mock_warn.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_listen_triggers_reconnect_on_liveness_probe_failure():
+    from src.main import _listen
+
+    class ProbeClient(FakeTelegramClient):
+        def __init__(self):
+            super().__init__(authorized=True)
+            self.connected = True
+            self.get_me_calls = 0
+
+        async def get_me(self):
+            self.get_me_calls += 1
+            raise RuntimeError("dead socket")
+
+    client = ProbeClient()
+    stop_event = asyncio.Event()
+    await guard(_listen(client, stop_event, liveness_interval=0.01, liveness_timeout=0.5))
+    assert client.get_me_calls >= 1
+    assert client.disconnect_awaited is True

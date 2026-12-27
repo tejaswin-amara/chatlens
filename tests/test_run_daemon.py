@@ -521,3 +521,87 @@ def test_debounce_evaluation_scenarios(tmp_path, monkeypatch):
     # 6. Corrupted timestamp recovery
     dedup.meta_set("last_startup_notify_ts", "corrupt_garbage_not_a_float")
     assert should_send_startup_notify(t0 + 950, debounce_seconds=900.0) is True
+
+
+def test_healthcheck_fails_when_bot_poll_stale(tmp_path):
+    """Health check must exit 1 with STALE_POLL when heartbeat is fresh but poll ts > 180s."""
+    test_db = tmp_path / "stale_poll_meta.db"
+    now = time.time()
+    conn = sqlite3.connect(test_db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO meta VALUES ('last_heartbeat', ?)", (str(now - 10),))
+    conn.execute("INSERT INTO meta VALUES ('last_bot_poll_ok_ts', ?)", (str(now - 300),))
+    conn.commit()
+    conn.close()
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
+        cwd=str(REPO_ROOT),
+    )
+    try:
+        wait_for_daemon_running(proc)
+        res = run_ps_script(["-HealthCheck", "-Database", str(test_db)])
+        assert res.returncode == 1
+        assert "STALE_POLL" in res.stdout
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_healthcheck_passes_when_heartbeat_and_poll_fresh(tmp_path):
+    """Health check must exit 0 when both last_heartbeat and last_bot_poll_ok_ts < 180s."""
+    test_db = tmp_path / "fresh_both_meta.db"
+    now = time.time()
+    conn = sqlite3.connect(test_db)
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO meta VALUES ('last_heartbeat', ?)", (str(now - 10),))
+    conn.execute("INSERT INTO meta VALUES ('last_bot_poll_ok_ts', ?)", (str(now - 15),))
+    conn.commit()
+    conn.close()
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)", "-m", "src.main"],
+        cwd=str(REPO_ROOT),
+    )
+    try:
+        wait_for_daemon_running(proc)
+        res = run_ps_script(["-HealthCheck", "-Database", str(test_db)])
+        assert res.returncode == 0
+        assert "Health check passed" in res.stdout
+        assert "FRESH" in res.stdout
+        assert "last_bot_poll_ok_ts" in res.stdout
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_autostart_and_watchdog_syntax_and_contracts():
+    """Verify register_autostart.ps1 and watchdog.ps1 parse under PS 5.1 AST and match contract."""
+    register_script = REPO_ROOT / "scripts" / "register_autostart.ps1"
+    for script in (register_script, WATCHDOG_SCRIPT):
+        escaped = str(script).replace("\\", "\\\\")
+        ps_code = f"""
+        $errors = $null
+        $tokens = $null
+        [System.Management.Automation.Language.Parser]::ParseFile(
+            '{escaped}',
+            [ref]$tokens,
+            [ref]$errors
+        ) | Out-Null
+        if ($errors -and $errors.Count -gt 0) {{
+            $errors | ForEach-Object {{ Write-Error $_.Message }}
+            exit 1
+        }}
+        Write-Output "SYNTAX_OK"
+        """
+        res = run_ps_command(ps_code)
+        assert res.returncode == 0, f"Parse errors in {script.name}:\n{res.stderr}"
+        assert "SYNTAX_OK" in res.stdout
+
+    reg_text = register_script.read_text(encoding="utf-8")
+    assert "-Continuous" in reg_text
+    assert "ChatLens-PA-HealthCheck" in reg_text
+
+    wd_text = WATCHDOG_SCRIPT.read_text(encoding="utf-8")
+    assert '$TaskName = "ChatLens-PA-Daemon"' in wd_text
+    assert "Start-ScheduledTask -TaskName $TaskName" in wd_text
