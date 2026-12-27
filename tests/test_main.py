@@ -69,6 +69,14 @@ def mock_valid_settings():
         s.allowed_chat_ids = [100]
         s.bot_token = MagicMock(get_secret_value=lambda: "token")
         s.owner_chat_id = 12345
+        s.erp_username = ""
+        s.captcha_onnx_model_path = ""
+        s.spark_state_sync_url = None
+        s.spark_state_sync_token = None
+        s.enable_health_server = False
+        s.port = 7860
+        s.sentry_dsn = None
+        s.telemetry_url = None
         s.validate_required = MagicMock()
         yield s
 
@@ -581,3 +589,143 @@ async def test_listen_triggers_reconnect_on_liveness_probe_failure():
     await guard(_listen(client, stop_event, liveness_interval=0.01, liveness_timeout=0.5))
     assert client.get_me_calls >= 1
     assert client.disconnect_awaited is True
+
+
+@pytest.mark.asyncio
+async def test_build_healthz_payload_ok_and_degraded(mock_valid_settings):
+    import json
+
+    from src.main import build_healthz_payload
+    from src.utils import clock
+    from src.utils.deduplication import deduplicator
+
+    loop = asyncio.get_running_loop()
+    now_ts = clock.now_ist().timestamp()
+
+    # Within 60s startup grace window -> ok even without heartbeat/poll timestamps
+    code_boot, payload_boot = build_healthz_payload(loop.time() - 10.0)
+    assert code_boot == 200
+    assert payload_boot["status"] == "ok"
+
+    # Past 60s uptime with fresh heartbeat and bot poll -> ok (200)
+    deduplicator.meta_set("last_heartbeat", str(now_ts - 15.0))
+    deduplicator.meta_set("last_bot_poll_ok_ts", str(now_ts - 20.0))
+    deduplicator.meta_set("erp_timetable_cache", json.dumps([{"course": "DSA"}, {"course": "OS"}]))
+
+    code_ok, payload_ok = build_healthz_payload(loop.time() - 120.0)
+    assert code_ok == 200
+    assert payload_ok["status"] == "ok"
+    assert payload_ok["erp_slots"] == 2
+    assert float(payload_ok["uptime_s"]) >= 119.0
+
+    # Stale last_heartbeat (> 180s) -> degraded (503)
+    deduplicator.meta_set("last_heartbeat", str(now_ts - 250.0))
+    code_stale_hb, payload_stale_hb = build_healthz_payload(loop.time() - 120.0)
+    assert code_stale_hb == 503
+    assert payload_stale_hb["status"] == "degraded"
+
+    # Fresh heartbeat but stale last_bot_poll_ok_ts (> 180s) -> degraded (503)
+    deduplicator.meta_set("last_heartbeat", str(now_ts - 5.0))
+    deduplicator.meta_set("last_bot_poll_ok_ts", str(now_ts - 250.0))
+    code_stale_poll, payload_stale_poll = build_healthz_payload(loop.time() - 120.0)
+    assert code_stale_poll == 503
+    assert payload_stale_poll["status"] == "degraded"
+
+
+@pytest.mark.asyncio
+async def test_run_health_server_routes_and_clean_shutdown(mock_valid_settings):
+    import json
+    import socket
+
+    from src.main import _run_health_server
+    from src.utils import clock
+    from src.utils.deduplication import deduplicator
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+
+    mock_valid_settings.port = free_port
+    now_ts = clock.now_ist().timestamp()
+    deduplicator.meta_set("last_heartbeat", str(now_ts - 5.0))
+    deduplicator.meta_set("last_bot_poll_ok_ts", str(now_ts - 5.0))
+
+    stop_event = asyncio.Event()
+    started = asyncio.get_running_loop().time() - 120.0
+    server_task = asyncio.create_task(_run_health_server(stop_event, started))
+
+    async def _http_get(path: str) -> tuple[str, dict]:
+        for _ in range(30):
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", free_port)
+                break
+            except OSError:
+                await asyncio.sleep(0.02)
+        else:
+            raise AssertionError("Health server failed to accept connections")
+        try:
+            writer.write(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode("ascii"))
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=3.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        head, _, body = raw.decode("utf-8").partition("\r\n\r\n")
+        status_line = head.splitlines()[0]
+        return status_line, json.loads(body)
+
+    try:
+        status_hz, body_hz = await _http_get("/healthz")
+        assert "200 OK" in status_hz
+        assert body_hz["status"] == "ok"
+
+        status_root, body_root = await _http_get("/")
+        assert "200 OK" in status_root
+        assert body_root["status"] == "ok"
+
+        status_404, body_404 = await _http_get("/unknown")
+        assert "404 Not Found" in status_404
+        assert body_404 == {"error": "not_found"}
+    finally:
+        stop_event.set()
+        await guard(server_task)
+
+
+def test_deduplicator_cloud_snapshot_roundtrip_and_max_last_id(tmp_path):
+    from src.utils.deduplication import MessageDeduplicator
+
+    src_db = MessageDeduplicator(db_path=str(tmp_path / "src_cloud.db"))
+    src_db.meta_set("last_startup_notify_ts", "1700000000")
+    src_db.meta_set("telegram_bot_update_offset", "42")
+    src_db.update_chat_state(-1001, 500)
+    src_db.update_chat_state(-1002, 200)
+    src_db.record_failure("src.sync", "TimeoutError", "Timed out once")
+
+    snapshot = src_db.export_cloud_snapshot()
+    assert snapshot["meta"]["telegram_bot_update_offset"] == "42"
+    assert len(snapshot["chat_state"]) == 2
+    assert len(snapshot["failure_log"]) == 1
+
+    # Target DB already has higher last_id for -1001 (900 > 500) and lower for -1002 (50 < 200)
+    dst_db = MessageDeduplicator(db_path=str(tmp_path / "dst_cloud.db"))
+    dst_db.meta_set("telegram_bot_update_offset", "99")
+    dst_db.update_chat_state(-1001, 900)
+    dst_db.update_chat_state(-1002, 50)
+
+    applied = dst_db.import_cloud_snapshot(snapshot)
+    assert applied >= 5
+
+    # Existing meta preserved (INSERT OR IGNORE); missing meta added
+    assert dst_db.meta_get("telegram_bot_update_offset") == "99"
+    assert dst_db.meta_get("last_startup_notify_ts") == "1700000000"
+
+    # MAX(last_id) preserved for both chats
+    assert dst_db.get_chat_state(-1001) == 900
+    assert dst_db.get_chat_state(-1002) == 200
+
+    # Failure log hydrated when empty
+    failures = dst_db.list_recent_failures(limit=10)
+    assert len(failures) == 1
+    assert failures[0]["component"] == "src.sync"
+    assert failures[0]["error_type"] == "TimeoutError"
+    assert failures[0]["message"] == "Timed out once"

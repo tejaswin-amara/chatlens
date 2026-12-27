@@ -19,7 +19,7 @@ from src.timetable import _DAY_FULL_TO_ABBR, T05_COURSE_METADATA
 from src.timetable import clear_cache as clear_timetable_cache
 from src.utils import clock
 from src.utils.deduplication import deduplicator
-from src.utils.logging import get_logger
+from src.utils.logging import capture_cron_checkin, get_logger
 
 logger = get_logger(__name__)
 
@@ -282,6 +282,8 @@ class AcademicERPSyncAgent:
         )
 
         now_dt = clock.now_ist()
+        started_mono = asyncio.get_running_loop().time()
+        checkin_id = capture_cron_checkin("erp-sync", "in_progress")
         sync_result: dict[str, Any] = {
             "success": True,
             "timestamp": now_dt.isoformat(),
@@ -290,171 +292,183 @@ class AcademicERPSyncAgent:
             "seating_deltas": 0,
             "timetable_deltas": 0,
         }
-
-        # 1. Attendance Scraping & Delta Detection
         try:
-            raw_records = await klu_erp.get_attendance(
-                academic_year=self.academic_year,
-                semester_id=self.semester_id,
-                update_cache=False,
-            )
-            if raw_records:
-                records = [enrich_course_record(r) for r in raw_records]
-                deltas = self._detect_attendance_deltas(records)
-                sync_result["attendance_deltas"] = len(deltas)
+            # 1. Attendance Scraping & Delta Detection
+            try:
+                raw_records = await klu_erp.get_attendance(
+                    academic_year=self.academic_year,
+                    semester_id=self.semester_id,
+                    update_cache=False,
+                )
+                if raw_records:
+                    records = [enrich_course_record(r) for r in raw_records]
+                    deltas = self._detect_attendance_deltas(records)
+                    sync_result["attendance_deltas"] = len(deltas)
 
-                # Persist updated cache and sync timestamp
-                deduplicator.meta_set("erp_attendance_cache", json.dumps(records))
-                deduplicator.meta_set("last_attendance_sync_ts", str(now_dt.timestamp()))
+                    # Persist updated cache and sync timestamp
+                    deduplicator.meta_set("erp_attendance_cache", json.dumps(records))
+                    deduplicator.meta_set("last_attendance_sync_ts", str(now_dt.timestamp()))
 
-                if deltas:
-                    try:
-                        deduplicator.add_outbox_event(
-                            event_type="erp.attendance_update",
-                            payload={
-                                "timestamp": now_dt.isoformat(),
-                                "term": self.term_label,
-                                "academic_year": self.academic_year,
-                                "semester_id": self.semester_id,
-                                "deltas_count": len(deltas),
-                                "deltas": deltas,
-                            },
-                        )
-                        logger.info("Emitted erp.attendance_update outbox event", count=len(deltas))
-                    except Exception as outbox_err:
-                        logger.warning(
-                            "Failed to emit attendance outbox event", error=str(outbox_err)
-                        )
+                    if deltas:
+                        try:
+                            deduplicator.add_outbox_event(
+                                event_type="erp.attendance_update",
+                                payload={
+                                    "timestamp": now_dt.isoformat(),
+                                    "term": self.term_label,
+                                    "academic_year": self.academic_year,
+                                    "semester_id": self.semester_id,
+                                    "deltas_count": len(deltas),
+                                    "deltas": deltas,
+                                },
+                            )
+                            logger.info(
+                                "Emitted erp.attendance_update outbox event", count=len(deltas)
+                            )
+                        except Exception as outbox_err:
+                            logger.warning(
+                                "Failed to emit attendance outbox event", error=str(outbox_err)
+                            )
 
-                    if send_alerts:
-                        alert_text = format_attendance_delta_alert(deltas, now_dt)
+                        if send_alerts:
+                            alert_text = format_attendance_delta_alert(deltas, now_dt)
+                            await self._dispatch_alert(alert_text)
+                            logger.info(
+                                "Attendance deltas dispatched to owner",
+                                count=len(deltas),
+                            )
+            except Exception as att_err:
+                logger.warning("Attendance sync cycle failed", error=str(att_err))
+                sync_result["attendance_error"] = str(att_err)
+
+            # 400ms rate-limit spacing between sequential ERP requests
+            await asyncio.sleep(0.4)
+
+            # 2. Internal Marks Scraping & Delta Detection
+            try:
+                marks = await klu_erp.get_marks(
+                    academic_year=self.academic_year,
+                    semester_id=self.semester_id,
+                    update_cache=False,
+                )
+                if marks:
+                    marks_deltas = self._detect_marks_deltas(marks)
+                    sync_result["marks_deltas"] = len(marks_deltas)
+                    klu_erp._save_marks_cache(self.academic_year, self.semester_id, marks)
+                    if marks_deltas:
+                        try:
+                            deduplicator.add_outbox_event(
+                                event_type="erp.marks_update",
+                                payload={
+                                    "timestamp": now_dt.isoformat(),
+                                    "term": self.term_label,
+                                    "academic_year": self.academic_year,
+                                    "semester_id": self.semester_id,
+                                    "deltas_count": len(marks_deltas),
+                                    "deltas": marks_deltas,
+                                },
+                            )
+                            logger.info(
+                                "Emitted erp.marks_update outbox event", count=len(marks_deltas)
+                            )
+                        except Exception as outbox_err:
+                            logger.warning(
+                                "Failed to emit marks outbox event", error=str(outbox_err)
+                            )
+
+                        if send_alerts:
+                            alert_text = self._format_marks_delta_alert(marks_deltas, now_dt)
+                            await self._dispatch_alert(alert_text)
+                            logger.info("Internal marks deltas dispatched", count=len(marks_deltas))
+            except Exception as marks_err:
+                logger.warning("Marks sync cycle failed", error=str(marks_err))
+                sync_result["marks_error"] = str(marks_err)
+
+            # 400ms rate-limit spacing between sequential ERP requests
+            await asyncio.sleep(0.4)
+
+            # 3. Exam Seating Allocations Check
+            try:
+                seating = await klu_erp.get_exam_seating()
+                if seating:
+                    seating_deltas = self._detect_seating_deltas(seating)
+                    sync_result["seating_deltas"] = len(seating_deltas)
+                    if seating_deltas and send_alerts:
+                        alert_text = self._format_seating_delta_alert(seating_deltas, now_dt)
                         await self._dispatch_alert(alert_text)
-                        logger.info(
-                            "Attendance deltas dispatched to owner",
-                            count=len(deltas),
-                        )
-        except Exception as att_err:
-            logger.warning("Attendance sync cycle failed", error=str(att_err))
-            sync_result["attendance_error"] = str(att_err)
+                        logger.info("Exam seating deltas dispatched", count=len(seating_deltas))
+            except Exception as seat_err:
+                logger.warning("Exam seating sync cycle failed", error=str(seat_err))
+                sync_result["seating_error"] = str(seat_err)
 
-        # 400ms rate-limit spacing between sequential ERP requests
-        await asyncio.sleep(0.4)
+            # 400ms rate-limit spacing between sequential ERP requests
+            await asyncio.sleep(0.4)
 
-        # 2. Internal Marks Scraping & Delta Detection
-        try:
-            marks = await klu_erp.get_marks(
-                academic_year=self.academic_year,
-                semester_id=self.semester_id,
-                update_cache=False,
+            # 4. Live Weekly Timetable Sync & Delta Detection
+            try:
+                tt_records = await klu_erp.get_timetable(
+                    academic_year=self.academic_year,
+                    semester_id=self.semester_id,
+                    update_cache=False,
+                )
+                if tt_records:
+                    tt_deltas, changed = self._detect_timetable_deltas(tt_records)
+                    sync_result["timetable_deltas"] = len(tt_deltas)
+                    if changed:
+                        deduplicator.meta_set("erp_timetable_cache", json.dumps(tt_records))
+                        clear_timetable_cache()
+                    deduplicator.meta_set("last_timetable_sync_ts", str(now_dt.timestamp()))
+
+                    if tt_deltas:
+                        try:
+                            deduplicator.add_outbox_event(
+                                event_type="erp.timetable_update",
+                                payload={
+                                    "timestamp": now_dt.isoformat(),
+                                    "term": self.term_label,
+                                    "academic_year": self.academic_year,
+                                    "semester_id": self.semester_id,
+                                    "deltas_count": len(tt_deltas),
+                                    "deltas": tt_deltas,
+                                },
+                            )
+                            logger.info(
+                                "Emitted erp.timetable_update outbox event",
+                                count=len(tt_deltas),
+                            )
+                        except Exception as outbox_err:
+                            logger.warning(
+                                "Failed to emit timetable outbox event",
+                                error=str(outbox_err),
+                            )
+
+                        if send_alerts:
+                            alert_text = self._format_timetable_delta_alert(tt_deltas, now_dt)
+                            await self._dispatch_alert(alert_text)
+                            logger.info("Timetable deltas dispatched", count=len(tt_deltas))
+            except Exception as tt_err:
+                logger.warning("Timetable sync cycle failed", error=str(tt_err))
+                sync_result["timetable_error"] = str(tt_err)
+
+            if (
+                "attendance_error" in sync_result
+                and "marks_error" in sync_result
+                and "seating_error" in sync_result
+                and "timetable_error" in sync_result
+            ):
+                sync_result["success"] = False
+                sync_result["reason"] = "All ERP sync stages failed"
+
+            deduplicator.meta_set("last_erp_sync_summary", json.dumps(sync_result))
+            return sync_result
+        finally:
+            elapsed = max(0.0, asyncio.get_running_loop().time() - started_mono)
+            capture_cron_checkin(
+                "erp-sync",
+                "ok" if sync_result.get("success") else "error",
+                check_in_id=checkin_id,
+                duration=elapsed,
             )
-            if marks:
-                marks_deltas = self._detect_marks_deltas(marks)
-                sync_result["marks_deltas"] = len(marks_deltas)
-                klu_erp._save_marks_cache(self.academic_year, self.semester_id, marks)
-                if marks_deltas:
-                    try:
-                        deduplicator.add_outbox_event(
-                            event_type="erp.marks_update",
-                            payload={
-                                "timestamp": now_dt.isoformat(),
-                                "term": self.term_label,
-                                "academic_year": self.academic_year,
-                                "semester_id": self.semester_id,
-                                "deltas_count": len(marks_deltas),
-                                "deltas": marks_deltas,
-                            },
-                        )
-                        logger.info(
-                            "Emitted erp.marks_update outbox event", count=len(marks_deltas)
-                        )
-                    except Exception as outbox_err:
-                        logger.warning("Failed to emit marks outbox event", error=str(outbox_err))
-
-                    if send_alerts:
-                        alert_text = self._format_marks_delta_alert(marks_deltas, now_dt)
-                        await self._dispatch_alert(alert_text)
-                        logger.info("Internal marks deltas dispatched", count=len(marks_deltas))
-        except Exception as marks_err:
-            logger.warning("Marks sync cycle failed", error=str(marks_err))
-            sync_result["marks_error"] = str(marks_err)
-
-        # 400ms rate-limit spacing between sequential ERP requests
-        await asyncio.sleep(0.4)
-
-        # 3. Exam Seating Allocations Check
-        try:
-            seating = await klu_erp.get_exam_seating()
-            if seating:
-                seating_deltas = self._detect_seating_deltas(seating)
-                sync_result["seating_deltas"] = len(seating_deltas)
-                if seating_deltas and send_alerts:
-                    alert_text = self._format_seating_delta_alert(seating_deltas, now_dt)
-                    await self._dispatch_alert(alert_text)
-                    logger.info("Exam seating deltas dispatched", count=len(seating_deltas))
-        except Exception as seat_err:
-            logger.warning("Exam seating sync cycle failed", error=str(seat_err))
-            sync_result["seating_error"] = str(seat_err)
-
-        # 400ms rate-limit spacing between sequential ERP requests
-        await asyncio.sleep(0.4)
-
-        # 4. Live Weekly Timetable Sync & Delta Detection
-        try:
-            tt_records = await klu_erp.get_timetable(
-                academic_year=self.academic_year,
-                semester_id=self.semester_id,
-                update_cache=False,
-            )
-            if tt_records:
-                tt_deltas, changed = self._detect_timetable_deltas(tt_records)
-                sync_result["timetable_deltas"] = len(tt_deltas)
-                if changed:
-                    deduplicator.meta_set("erp_timetable_cache", json.dumps(tt_records))
-                    clear_timetable_cache()
-                deduplicator.meta_set("last_timetable_sync_ts", str(now_dt.timestamp()))
-
-                if tt_deltas:
-                    try:
-                        deduplicator.add_outbox_event(
-                            event_type="erp.timetable_update",
-                            payload={
-                                "timestamp": now_dt.isoformat(),
-                                "term": self.term_label,
-                                "academic_year": self.academic_year,
-                                "semester_id": self.semester_id,
-                                "deltas_count": len(tt_deltas),
-                                "deltas": tt_deltas,
-                            },
-                        )
-                        logger.info(
-                            "Emitted erp.timetable_update outbox event",
-                            count=len(tt_deltas),
-                        )
-                    except Exception as outbox_err:
-                        logger.warning(
-                            "Failed to emit timetable outbox event",
-                            error=str(outbox_err),
-                        )
-
-                    if send_alerts:
-                        alert_text = self._format_timetable_delta_alert(tt_deltas, now_dt)
-                        await self._dispatch_alert(alert_text)
-                        logger.info("Timetable deltas dispatched", count=len(tt_deltas))
-        except Exception as tt_err:
-            logger.warning("Timetable sync cycle failed", error=str(tt_err))
-            sync_result["timetable_error"] = str(tt_err)
-
-        if (
-            "attendance_error" in sync_result
-            and "marks_error" in sync_result
-            and "seating_error" in sync_result
-            and "timetable_error" in sync_result
-        ):
-            sync_result["success"] = False
-            sync_result["reason"] = "All ERP sync stages failed"
-
-        deduplicator.meta_set("last_erp_sync_summary", json.dumps(sync_result))
-        return sync_result
 
     def _detect_attendance_deltas(
         self, current_records: list[dict[str, Any]]

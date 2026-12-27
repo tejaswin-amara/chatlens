@@ -210,3 +210,80 @@ class TestKLUERPClientONNXIntegration:
         mock_onnx.assert_called_once_with(b"fake_png")
         mock_budget.assert_called_once()
         mock_genai_client.models.generate_content.assert_called_once()
+
+
+class TestEnsureOnnxModel:
+    def test_skips_download_when_sha256_matches(self, tmp_path: Path):
+        import hashlib
+
+        import respx
+
+        from src.erp.captcha_onnx import ensure_onnx_model
+
+        payload = b"existing-valid-onnx-bytes"
+        expected = hashlib.sha256(payload).hexdigest().upper()
+        target = tmp_path / "crnn.onnx"
+        target.write_bytes(payload)
+
+        with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+            route = router.get("https://example.com/crnn.onnx").respond(200, content=b"new")
+            result = ensure_onnx_model(
+                target, url="https://example.com/crnn.onnx", expected_sha256=expected
+            )
+
+        assert result == target
+        assert not route.called
+        assert target.read_bytes() == payload
+
+    def test_writes_atomically_when_download_sha256_matches(self, tmp_path: Path):
+        import hashlib
+        import os
+
+        import respx
+
+        from src.erp.captcha_onnx import ensure_onnx_model
+
+        payload = b"downloaded-valid-onnx-model"
+        expected = hashlib.sha256(payload).hexdigest().lower()
+        target = tmp_path / "models" / "crnn.onnx"
+        replace_calls: list[tuple[Path, Path]] = []
+        orig_replace = os.replace
+
+        def spy_replace(src, dst):
+            replace_calls.append((Path(src), Path(dst)))
+            return orig_replace(src, dst)
+
+        with (
+            respx.mock(assert_all_mocked=True) as router,
+            patch("src.erp.captcha_onnx.os.replace", side_effect=spy_replace),
+        ):
+            route = router.get("https://example.com/crnn.onnx").respond(200, content=payload)
+            result = ensure_onnx_model(
+                target, url="https://example.com/crnn.onnx", expected_sha256=expected
+            )
+
+        assert route.called
+        assert result == target
+        assert target.read_bytes() == payload
+        assert not target.with_suffix(".onnx.tmp").exists()
+        assert replace_calls == [(target.with_suffix(".onnx.tmp"), target)]
+
+    def test_returns_none_without_writing_target_on_sha256_mismatch(self, tmp_path: Path):
+        import respx
+
+        from src.erp.captcha_onnx import ensure_onnx_model
+
+        target = tmp_path / "crnn.onnx"
+
+        with respx.mock(assert_all_mocked=True) as router:
+            route = router.get("https://example.com/crnn.onnx").respond(
+                200, content=b"corrupted-payload"
+            )
+            result = ensure_onnx_model(
+                target, url="https://example.com/crnn.onnx", expected_sha256="0" * 64
+            )
+
+        assert route.called
+        assert result is None
+        assert not target.exists()
+        assert not target.with_suffix(".onnx.tmp").exists()

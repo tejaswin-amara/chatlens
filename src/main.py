@@ -3,8 +3,11 @@
 import asyncio
 import contextlib
 import inspect
+import json
+import os
 import signal
 import sys
+from pathlib import Path
 
 import httpx
 from telethon.errors import (
@@ -19,9 +22,157 @@ from telethon.errors import (
 from src.config import settings
 from src.ingestion.handlers import catch_up_chats, register_handlers
 from src.ingestion.telegram_client import create_telegram_client
-from src.utils.logging import configure_logging, get_logger
+from src.utils.logging import (
+    _is_safe_http_endpoint,
+    capture_cron_checkin,
+    configure_logging,
+    get_logger,
+    install_global_exception_hooks,
+)
 
 logger = get_logger(__name__)
+
+_CLOUD_SYNC_TIMEOUT = 10.0
+
+
+def _cloud_sync_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if settings.spark_state_sync_token and hasattr(
+        settings.spark_state_sync_token, "get_secret_value"
+    ):
+        tok = settings.spark_state_sync_token.get_secret_value()
+        if isinstance(tok, str) and tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    return headers
+
+
+async def _hydrate_cloud_state() -> None:
+    url = settings.spark_state_sync_url
+    if not isinstance(url, str) or not _is_safe_http_endpoint(url):
+        return
+    from src.utils.deduplication import deduplicator
+
+    try:
+        async with httpx.AsyncClient(timeout=_CLOUD_SYNC_TIMEOUT) as client:
+            resp = await client.get(url, headers=_cloud_sync_headers())
+            resp.raise_for_status()
+            payload = resp.json()
+        applied = await asyncio.to_thread(deduplicator.import_cloud_snapshot, payload)
+        logger.info("Hydrated SPARK state from cloud snapshot", entries=applied)
+    except Exception as exc:
+        logger.warning("Cloud state hydration skipped", error=str(exc))
+
+
+async def _sync_cloud_state() -> None:
+    url = settings.spark_state_sync_url
+    if not isinstance(url, str) or not _is_safe_http_endpoint(url):
+        return
+    from src.utils.deduplication import deduplicator
+
+    try:
+        snapshot = await asyncio.to_thread(deduplicator.export_cloud_snapshot)
+        async with httpx.AsyncClient(timeout=_CLOUD_SYNC_TIMEOUT) as client:
+            resp = await client.put(url, json=snapshot, headers=_cloud_sync_headers())
+            resp.raise_for_status()
+    except Exception as exc:
+        logger.warning("Cloud state sync failed", error=str(exc))
+
+
+def build_healthz_payload(started_monotonic: float) -> tuple[int, dict[str, object]]:
+    """Build /healthz HTTP status and scrubbed JSON metrics payload."""
+    from src.utils import clock
+    from src.utils.deduplication import deduplicator
+
+    now_ts = clock.now_ist().timestamp()
+    uptime_s = round(max(0.0, asyncio.get_running_loop().time() - started_monotonic), 1)
+
+    def _age_for(key: str) -> float | None:
+        raw = deduplicator.meta_get(key)
+        if not raw:
+            return None
+        try:
+            return round(now_ts - float(raw), 1)
+        except (ValueError, TypeError):
+            return None
+
+    hb_age = _age_for("last_heartbeat")
+    poll_age = _age_for("last_bot_poll_ok_ts")
+
+    erp_slots = 0
+    tt_raw = deduplicator.meta_get("erp_timetable_cache")
+    if tt_raw:
+        with contextlib.suppress(ValueError, TypeError):
+            parsed = json.loads(tt_raw)
+            if isinstance(parsed, list):
+                erp_slots = len(parsed)
+
+    recent_errors = deduplicator.count_recent_failures(window_seconds=3600.0)
+    degraded = False
+    if uptime_s > 60.0:
+        if hb_age is None or hb_age > 180.0:
+            degraded = True
+        if settings.bot_token and settings.owner_chat_id and (poll_age is None or poll_age > 180.0):
+            degraded = True
+
+    status_code = 503 if degraded else 200
+    return status_code, {
+        "status": "degraded" if degraded else "ok",
+        "uptime_s": uptime_s,
+        "last_heartbeat_age_s": hb_age,
+        "last_bot_poll_age_s": poll_age,
+        "erp_slots": erp_slots,
+        "recent_error_count": recent_errors,
+    }
+
+
+async def _run_health_server(stop_event: asyncio.Event, started_monotonic: float) -> None:
+    raw_port = (
+        settings.port
+        if isinstance(settings.port, int) and not isinstance(settings.port, bool)
+        else 7860
+    )
+    port = raw_port
+
+    async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            with contextlib.suppress(Exception):
+                req_line = await asyncio.wait_for(reader.readline(), timeout=2.0)
+                parts = req_line.decode("ascii", errors="ignore").split()
+                path = parts[1].split("?", 1)[0] if len(parts) >= 2 else "/"
+                if path not in ("/", "/healthz"):
+                    body = b'{"error":"not_found"}'
+                    status = "404 Not Found"
+                else:
+                    code, payload = build_healthz_payload(started_monotonic)
+                    body = json.dumps(payload).encode("utf-8")
+                    status = "200 OK" if code == 200 else "503 Service Unavailable"
+                header = (
+                    f"HTTP/1.1 {status}\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: close\r\n\r\n"
+                ).encode("ascii")
+                writer.write(header + body)
+                await asyncio.wait_for(writer.drain(), timeout=2.0)
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+
+    try:
+        server = await asyncio.start_server(_handle, host="0.0.0.0", port=port)  # noqa: S104
+    except OSError as exc:
+        logger.error("Failed to bind health probe HTTP server", port=port, error=str(exc))
+        await stop_event.wait()
+        return
+
+    logger.info("Health probe HTTP server listening", port=port)
+    try:
+        await stop_event.wait()
+    finally:
+        server.close()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
 
 
 async def bot_callback_poll() -> None:
@@ -266,6 +417,7 @@ async def run_briefing() -> None:
                         await asyncio.to_thread(bot.send, text)
                         _mark_sent_today(today_str)
                         await asyncio.to_thread(deduplicator.prune_expired)
+                        capture_cron_checkin("daily-briefing", "ok")
                         logger.info("Daily briefing dispatched and database pruned")
                         break
                     except Exception as send_err:
@@ -277,6 +429,7 @@ async def run_briefing() -> None:
                 raise
             except Exception as e:
                 logger.error("Failed to build or send briefing", error=str(e), retry=retry)
+                capture_cron_checkin("daily-briefing", "error")
                 if retry < max_retries - 1:
                     await asyncio.sleep(backoff_sec)
 
@@ -307,7 +460,7 @@ async def run_heartbeat() -> None:
                     except (ValueError, TypeError):
                         pass
 
-            # 2. External Google Sheets heartbeat: Periodic (900s), bounded & isolated
+            # 2. External Google Sheets heartbeat, Sentry Cron & cloud sync (900s)
             now_ts = time.time()
             if now_ts - last_sheets_sync >= 900:
                 try:
@@ -322,6 +475,8 @@ async def run_heartbeat() -> None:
                     logger.warning("Google Sheets heartbeat timed out", timeout_s=20)
                 except Exception as sheets_err:
                     logger.warning("Failed to log Google Sheets heartbeat", error=str(sheets_err))
+                capture_cron_checkin("spark-heartbeat", "ok")
+                await _sync_cloud_state()
 
         except asyncio.CancelledError:
             raise
@@ -554,8 +709,6 @@ def should_send_startup_notify(
 
 
 async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> int:
-    import asyncio
-
     configure_logging()
     logger.info("Starting ChatLens Enterprise PA Bot Daemon")
 
@@ -569,11 +722,23 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
         client = create_telegram_client()
 
     loop = asyncio.get_running_loop()
+    install_global_exception_hooks(loop)
+    started_monotonic = loop.time()
     if stop_event is None:
         stop_event = asyncio.Event()
 
     if handle_signals:
         _install_signal_handlers(loop, stop_event)
+
+    await _hydrate_cloud_state()
+    if isinstance(settings.erp_username, str) and settings.erp_username:
+        from src.erp.captcha_onnx import DEFAULT_MODEL_PATH, ensure_onnx_model
+
+        raw_model = settings.captcha_onnx_model_path
+        model_path = Path(
+            raw_model if isinstance(raw_model, str) and raw_model else DEFAULT_MODEL_PATH
+        )
+        await asyncio.to_thread(ensure_onnx_model, model_path)
 
     register_handlers(client)
 
@@ -606,6 +771,19 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
     ]
     if settings.bot_token and settings.owner_chat_id:
         jobs.append(asyncio.create_task(supervise("bot_poll", bot_callback_poll, stop_event)))
+    health_enabled = (
+        isinstance(settings.enable_health_server, bool) and settings.enable_health_server
+    ) or bool(os.getenv("PORT"))
+    if health_enabled:
+        jobs.append(
+            asyncio.create_task(
+                supervise(
+                    "health_server",
+                    lambda: _run_health_server(stop_event, started_monotonic),
+                    stop_event,
+                )
+            )
+        )
 
     startup_sent = False
     backoff = BACKOFF_START
@@ -716,6 +894,8 @@ async def run_daemon(*, client=None, stop_event=None, handle_signals=True) -> in
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            await _sync_cloud_state()
         if client and hasattr(client, "is_connected"):
             is_conn = (
                 client.is_connected() if callable(client.is_connected) else client.is_connected

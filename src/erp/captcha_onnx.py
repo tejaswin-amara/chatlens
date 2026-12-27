@@ -18,13 +18,17 @@ lazily so importing this module never fails when the ``ocr`` extra is absent.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
+import os
 import re
 from pathlib import Path
 from threading import Lock
 from typing import Any
+
+import httpx
 
 from src.config import settings
 from src.utils.logging import get_logger
@@ -40,7 +44,55 @@ DEFAULT_MODEL_PATH = Path("data/models/crnn.onnx")
 DEFAULT_MIN_CONFIDENCE = 0.25
 MIN_CAPTCHA_LEN = 4
 MAX_CAPTCHA_LEN = 7
+PINNED_MODEL_URL = (
+    "https://raw.githubusercontent.com/tejaswin-amara/klu-erp-autofill/main/model/crnn.onnx"
+)
+PINNED_MODEL_SHA256 = "AB44DA9B1D244C9406BC645D97025F253EDD4522015ED1B7C2A9BC41A15030AA"
 _LOWER_ASCII_RE = re.compile(r"^[a-z]+$")
+
+
+def ensure_onnx_model(
+    model_path: Path | str | None = None,
+    *,
+    url: str = PINNED_MODEL_URL,
+    expected_sha256: str = PINNED_MODEL_SHA256,
+) -> Path | None:
+    """Ensure ``crnn.onnx`` exists locally and matches the pinned SHA-256 checksum."""
+    target = Path(model_path or settings.captcha_onnx_model_path or DEFAULT_MODEL_PATH)
+    expected = expected_sha256.strip().upper()
+    if target.is_file():
+        digest = hashlib.sha256(target.read_bytes()).hexdigest().upper()
+        if digest == expected:
+            return target
+        logger.warning("ONNX model checksum mismatch on disk; re-downloading")
+        target.unlink(missing_ok=True)
+
+    if not url.startswith("https://"):
+        raise ValueError("ONNX model download URL must use HTTPS")
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_suffix(".onnx.tmp")
+    try:
+        with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            if not str(resp.url).startswith("https://"):
+                raise ValueError("ONNX model redirect downgraded off HTTPS")
+            payload = resp.content
+        actual = hashlib.sha256(payload).hexdigest().upper()
+        if actual != expected:
+            logger.error("Downloaded ONNX model SHA-256 mismatch", actual=actual)
+            return None
+        tmp_path.write_bytes(payload)
+        os.replace(tmp_path, target)
+        logger.info("Bootstrapped ONNX captcha model", path=str(target), bytes=len(payload))
+        return target
+    except Exception as exc:
+        logger.warning("Failed to bootstrap ONNX captcha model", error=str(exc))
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        return None
+
 
 _SESSION_LOCK = Lock()
 _SESSION_CACHE: dict[Path, tuple[Any, str, str, dict[str, Any]]] = {}

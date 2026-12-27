@@ -1023,6 +1023,7 @@ async def handle_bot_command(msg: dict) -> None:
         "sync": "/sync",
         "erp_sync": "/sync",
         "crawl": "/sync",
+        "errors": "/errors",
         "index_summary": "/index_summary",
         "summary": "/index_summary",
         "index": "/index_summary",
@@ -1071,6 +1072,7 @@ async def handle_bot_command(msg: dict) -> None:
         "/quarantine",
         "/quarantined",
         "/quarantine_inspect",
+        "/errors",
         "/rescan",
         "/scan",
         "/undo",
@@ -1117,6 +1119,7 @@ async def handle_bot_command(msg: dict) -> None:
             "• `/status` — Live daemon & chat monitoring status\n"
             "• `/rescan` — Deep-scan course group messages & files (past 7 days)\n"
             "• `/quarantine` — View isolated prompt injection attempts\n"
+            "• `/errors` — View recent scrubbed daemon & sync failures\n"
             "• `/undo` — Revert last applied calendar override\n"
             "• `/help` — Show all available options\n\n"
             "💬 *Tap any button below or ask a question directly!*"
@@ -1558,6 +1561,24 @@ async def handle_bot_command(msg: dict) -> None:
         inputs = await fetch_briefing_inputs()
         text_briefing = build_briefing(clock.now_ist(), *inputs)
         await asyncio.to_thread(bot.send, text_briefing)
+
+    elif cmd == "/errors":
+        from src.utils import clock
+
+        failures = deduplicator.list_recent_failures(limit=10)
+        if not failures:
+            await asyncio.to_thread(
+                bot.send, "✅ **Failure Ledger**: Zero recent failures recorded."
+            )
+        else:
+            lines = [f"⚠️ **Recent Failure Ledger** ({len(failures)} latest scrubbed events):\n"]
+            for item in failures:
+                ts_str = datetime.fromtimestamp(item["ts"], tz=clock.IST).strftime("%d %b %H:%M")
+                lines.append(
+                    f"• `{ts_str}` **{item['component']}** (`{item['error_type']}`)\n"
+                    f"  └ {item['message'][:160]}"
+                )
+            await asyncio.to_thread(bot.send, "\n".join(lines))
 
     elif cmd in ("/quarantine", "/quarantined"):
         from src.governance.audit import audit_logger

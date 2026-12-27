@@ -1032,3 +1032,37 @@ async def test_exam_command_uses_t05_calendar():
         out = mock_send.call_args[0][0]
         assert "Trimester 5 (T05)" in out
         assert "Dr. Dinesh Kumar" not in out
+
+
+@pytest.mark.asyncio
+async def test_errors_command_empty_and_populated():
+    from src.config import settings
+    from src.ingestion.handlers import handle_bot_command
+    from src.utils.deduplication import deduplicator
+
+    settings.owner_chat_id = 12345
+    msg = {"chat": {"id": 12345}, "text": "/errors"}
+
+    with patch("src.notify.bot.bot.send") as mock_send:
+        await handle_bot_command(msg)
+        mock_send.assert_called_once()
+        assert "Zero recent failures recorded" in mock_send.call_args[0][0]
+
+    fake_bot = "bot12345678:SecretBotToken_ABCDEF123"
+    fake_key = "AIza" + "SyHandlerTestKey1234567890abcdefgh"
+    deduplicator.record_failure(
+        "src.erp.sync",
+        "RuntimeError",
+        f"Sync failed calling {fake_bot} with {fake_key}",
+    )
+
+    with patch("src.notify.bot.bot.send") as mock_send:
+        await handle_bot_command(msg)
+        mock_send.assert_called_once()
+        reply = mock_send.call_args[0][0]
+        assert "Recent Failure Ledger" in reply
+        assert "src.erp.sync" in reply
+        assert "RuntimeError" in reply
+        assert "***" in reply
+        assert fake_bot not in reply
+        assert fake_key not in reply

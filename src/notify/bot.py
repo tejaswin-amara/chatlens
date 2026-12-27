@@ -137,6 +137,7 @@ DEFAULT_BOT_COMMANDS = [
     {"command": "status", "description": "Live daemon & chat monitoring status"},
     {"command": "rescan", "description": "Deep-scan course groups (past 7 days)"},
     {"command": "quarantine", "description": "View isolated prompt injection attempts"},
+    {"command": "errors", "description": "Recent scrubbed daemon & sync failures"},
     {"command": "undo", "description": "Revert last applied calendar override"},
     {"command": "index_summary", "description": "Executive briefing across chats & documents"},
     {"command": "help", "description": "Show all available options"},
