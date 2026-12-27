@@ -144,3 +144,27 @@ def test_sentry_before_send_scrubs_secrets_and_raw_message_fields():
     for dropped in ("msg_text", "message_text", "sender_name", "chat_title"):
         assert dropped not in scrubbed["extra"]
     assert scrubbed["extra"]["safe_id"] == 42
+
+
+def test_stdlib_redacting_filter_and_httpx_silenced():
+    import logging
+
+    from src.utils.logging import _RedactingFilter, configure_logging
+
+    configure_logging()
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+    filt = _RedactingFilter()
+    rec = logging.LogRecord(
+        name="httpx",
+        level=logging.WARNING,
+        pathname=__file__,
+        lineno=1,
+        msg="HTTP Request: POST %s %s",
+        args=("https://api.telegram.org/bot12345678:ABCdef_XYZ123/getUpdates", '"HTTP/1.1 200 OK"'),
+        exc_info=None,
+    )
+    assert filt.filter(rec) is True
+    assert "ABCdef_XYZ123" not in rec.getMessage()
+    assert "https://api.telegram.org/***/getUpdates" in rec.getMessage()

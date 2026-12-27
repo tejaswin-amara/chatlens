@@ -1,5 +1,6 @@
 """Structured JSON logging configuration and Sentry initialization."""
 
+import contextlib
 import logging
 import re
 import sys
@@ -86,14 +87,34 @@ def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
     return event
 
 
+class _RedactingFilter(logging.Filter):
+    """Defense-in-depth filter ensuring stdlib loggers (e.g. httpx) never leak tokens/PII."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        with contextlib.suppress(Exception):
+            rendered = record.getMessage()
+            redacted = _redact_str(rendered)
+            if redacted != rendered:
+                record.msg = redacted
+                record.args = ()
+        return True
+
+
 def configure_logging() -> None:
     if hasattr(sys.stdout, "reconfigure"):
-        import contextlib
-
         with contextlib.suppress(Exception):
             sys.stdout.reconfigure(line_buffering=True)
     log_level = getattr(logging, settings.log_level.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", stream=sys.stdout, level=log_level)
+    root_logger = logging.getLogger()
+    if not any(isinstance(f, _RedactingFilter) for f in root_logger.filters):
+        root_logger.addFilter(_RedactingFilter())
+    for handler in root_logger.handlers:
+        if not any(isinstance(f, _RedactingFilter) for f in handler.filters):
+            handler.addFilter(_RedactingFilter())
+    # Prevent httpx/httpcore from logging raw request URLs (which embed BOT_TOKEN) at INFO.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
