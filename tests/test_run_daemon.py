@@ -601,7 +601,9 @@ def test_autostart_and_watchdog_syntax_and_contracts():
     reg_text = register_script.read_text(encoding="utf-8")
     assert "-Continuous" in reg_text
     assert "ChatLens-PA-HealthCheck" in reg_text
+    assert "StopAtDurationEnd = $false" in reg_text
 
     wd_text = WATCHDOG_SCRIPT.read_text(encoding="utf-8")
     assert '$TaskName = "ChatLens-PA-Daemon"' in wd_text
     assert "Start-ScheduledTask -TaskName $TaskName" in wd_text
+    assert wd_text.index("-HealthCheck") < wd_text.index("Test-Path $Halt2File")

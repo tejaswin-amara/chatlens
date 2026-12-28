@@ -729,3 +729,49 @@ def test_deduplicator_cloud_snapshot_roundtrip_and_max_last_id(tmp_path):
     assert failures[0]["component"] == "src.sync"
     assert failures[0]["error_type"] == "TimeoutError"
     assert failures[0]["message"] == "Timed out once"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_updates_sync_cooldown_even_on_sheets_error(mock_valid_settings):
+    with (
+        patch(
+            "src.workspace.sheets_logger.sheets_logger.log_heartbeat",
+            side_effect=RuntimeError("sheets down"),
+        ) as mock_hb,
+        patch("src.main._sync_cloud_state", new_callable=AsyncMock) as mock_sync,
+        patch("src.main.capture_cron_checkin") as mock_checkin,
+        patch("src.main.asyncio.sleep", side_effect=[None, asyncio.CancelledError]),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await guard(run_heartbeat())
+
+    # Sheets failed on tick 1 -> cooldown updated, so tick 2 must NOT hammer Sheets/D1/Sentry.
+    mock_hb.assert_called_once()
+    mock_sync.assert_awaited_once()
+    mock_checkin.assert_called_once_with("spark-heartbeat", "ok")
+
+
+@pytest.mark.asyncio
+async def test_cloud_state_sync_and_hydration_scrub_secrets(mock_valid_settings):
+    from src.main import _hydrate_cloud_state, _sync_cloud_state
+
+    mock_valid_settings.spark_state_sync_url = "https://state.example.com/state"
+    fake_bot = "bot99112233:SecretSyncToken_ABC"
+
+    with (
+        patch("src.main.httpx.AsyncClient") as mock_client_cls,
+        patch("src.main.logger.warning") as mock_warn,
+    ):
+        client = AsyncMock()
+        client.get.side_effect = RuntimeError(f"boom {fake_bot}")
+        client.put.side_effect = RuntimeError(f"put boom {fake_bot}")
+        mock_client_cls.return_value.__aenter__.return_value = client
+
+        await _hydrate_cloud_state()
+        await _sync_cloud_state()
+
+    assert mock_warn.call_count == 2
+    for call in mock_warn.call_args_list:
+        err_val = call.kwargs.get("error", "")
+        assert fake_bot not in err_val
+        assert "***" in err_val

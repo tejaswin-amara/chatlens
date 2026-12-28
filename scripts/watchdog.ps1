@@ -35,7 +35,21 @@ if (-not (Test-Path "logs")) {
     New-Item -ItemType Directory -Path "logs" -Force | Out-Null
 }
 
-# 0. Respect exit-code-2 halt sentinel (Invariant 8: never restart unrecoverable config/auth failures)
+# 1. Run official HealthCheck first so a live healthy daemon is never masked by stale halt2
+$HealthOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -HealthCheck 2>&1
+$HealthExit = $LASTEXITCODE
+
+if ($HealthExit -eq 0 -and (-not $ForceRestart)) {
+    if (Test-Path $Halt2File) {
+        Remove-Item -Path $Halt2File -Force -ErrorAction SilentlyContinue
+    }
+    if (-not $Quiet) {
+        Write-Host "[$Timestamp] [WATCHDOG] OK: $HealthOutput" -ForegroundColor Green
+    }
+    exit 0
+}
+
+# 2. Respect exit-code-2 halt sentinel when unhealthy/stopped (Invariant 8)
 if (Test-Path $Halt2File) {
     $HaltMsg = "[$Timestamp] [WATCHDOG] Halt sentinel ($Halt2File) detected after exit code 2. Aborting resurrection."
     Write-Host $HaltMsg -ForegroundColor Red
@@ -44,18 +58,7 @@ if (Test-Path $Halt2File) {
     exit 2
 }
 
-# 1. Run official HealthCheck
-$HealthOutput = & powershell -NoProfile -ExecutionPolicy Bypass -File "$DaemonScript" -HealthCheck 2>&1
-$HealthExit = $LASTEXITCODE
-
-if ($HealthExit -eq 0 -and (-not $ForceRestart)) {
-    if (-not $Quiet) {
-        Write-Host "[$Timestamp] [WATCHDOG] OK: $HealthOutput" -ForegroundColor Green
-    }
-    exit 0
-}
-
-# 2. HealthCheck failed or ForceRestart requested - Resurrect daemon!
+# 3. HealthCheck failed or ForceRestart requested - Resurrect daemon!
 $LogMsg = "[$Timestamp] [WATCHDOG] Daemon unhealthy or stopped (code $HealthExit). Resurrecting daemon..."
 Write-Host $LogMsg -ForegroundColor Yellow
 Rotate-LogIfOversized -Path $LogFile
