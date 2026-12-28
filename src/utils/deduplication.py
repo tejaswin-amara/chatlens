@@ -770,6 +770,8 @@ class MessageDeduplicator:
             ).fetchone()
             return int(row[0]) if row else 0
 
+    _CLOUD_EXCLUDED_META_KEYS = frozenset({"erp_session_cookies"})
+
     def export_cloud_snapshot(self) -> dict[str, Any]:
         """Export durable meta, chat_state, and recent failure_log for cloud sync."""
         with self._get_conn() as conn:
@@ -780,7 +782,11 @@ class MessageDeduplicator:
                 "FROM failure_log ORDER BY id DESC LIMIT 100"
             ).fetchall()
         return {
-            "meta": {str(k): str(v) for k, v in meta_rows if v is not None},
+            "meta": {
+                str(k): str(v)
+                for k, v in meta_rows
+                if v is not None and str(k) not in self._CLOUD_EXCLUDED_META_KEYS
+            },
             "chat_state": [
                 {"chat_id": int(r[0]), "last_id": int(r[1]), "updated": float(r[2] or 0.0)}
                 for r in chat_rows
