@@ -5,9 +5,11 @@ import contextlib
 import inspect
 import json
 import os
+import re
 import signal
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 from telethon.errors import (
@@ -34,6 +36,7 @@ from src.utils.logging import (
 logger = get_logger(__name__)
 
 _CLOUD_SYNC_TIMEOUT = 10.0
+_FIRESTORE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _cloud_sync_headers() -> dict[str, str]:
@@ -47,11 +50,105 @@ def _cloud_sync_headers() -> dict[str, str]:
     return headers
 
 
+def _firestore_sync_target() -> tuple[str, str] | None:
+    proj = getattr(settings, "spark_firestore_project", None)
+    if not isinstance(proj, str) or not _FIRESTORE_ID_RE.match(proj.strip()):
+        return None
+    doc = getattr(settings, "spark_firestore_doc", "default")
+    doc_id = (
+        doc.strip() if isinstance(doc, str) and _FIRESTORE_ID_RE.match(doc.strip()) else "default"
+    )
+    return proj.strip(), doc_id
+
+
+def _firestore_doc_url(project: str, doc_id: str) -> str:
+    return (
+        f"https://firestore.googleapis.com/v1/projects/{project}"
+        f"/databases/(default)/documents/spark_state/{doc_id}"
+    )
+
+
+def _firestore_headers(project: str) -> dict[str, str]:
+    import google.auth
+    import google.auth.transport.requests
+
+    creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/datastore"])
+    if not creds.valid or not creds.token:
+        creds.refresh(google.auth.transport.requests.Request())
+    return {
+        "Authorization": f"Bearer {creds.token}",
+        "Content-Type": "application/json",
+        "x-goog-user-project": project,
+    }
+
+
+def _to_firestore_value(val: Any) -> dict[str, Any]:
+    if val is None:
+        return {"nullValue": None}
+    if isinstance(val, bool):
+        return {"booleanValue": val}
+    if isinstance(val, int):
+        return {"integerValue": str(val)}
+    if isinstance(val, float):
+        return {"doubleValue": val}
+    if isinstance(val, dict):
+        return {"mapValue": {"fields": {str(k): _to_firestore_value(v) for k, v in val.items()}}}
+    if isinstance(val, list):
+        return {"arrayValue": {"values": [_to_firestore_value(v) for v in val]}}
+    return {"stringValue": str(val)}
+
+
+def _from_firestore_value(raw: Any) -> Any:
+    if not isinstance(raw, dict):
+        return None
+    if "nullValue" in raw:
+        return None
+    if "booleanValue" in raw:
+        return bool(raw["booleanValue"])
+    if "integerValue" in raw:
+        return int(raw["integerValue"])
+    if "doubleValue" in raw:
+        return float(raw["doubleValue"])
+    if "stringValue" in raw:
+        return str(raw["stringValue"])
+    if "mapValue" in raw:
+        fields = raw["mapValue"].get("fields", {})
+        return (
+            {str(k): _from_firestore_value(v) for k, v in fields.items()}
+            if isinstance(fields, dict)
+            else {}
+        )
+    if "arrayValue" in raw:
+        vals = raw["arrayValue"].get("values", [])
+        return [_from_firestore_value(v) for v in vals] if isinstance(vals, list) else []
+    return None
+
+
 async def _hydrate_cloud_state() -> None:
+    from src.utils.deduplication import deduplicator
+
+    fs_target = _firestore_sync_target()
+    if fs_target is not None:
+        project, doc_id = fs_target
+        try:
+            headers = await asyncio.to_thread(_firestore_headers, project)
+            async with httpx.AsyncClient(timeout=_CLOUD_SYNC_TIMEOUT) as client:
+                resp = await client.get(_firestore_doc_url(project, doc_id), headers=headers)
+                if resp.status_code == 404:
+                    logger.info("No existing Firestore SPARK snapshot found", project=project)
+                    return
+                resp.raise_for_status()
+                fields = resp.json().get("fields", {})
+            payload = {str(k): _from_firestore_value(v) for k, v in fields.items()}
+            applied = await asyncio.to_thread(deduplicator.import_cloud_snapshot, payload)
+            logger.info("Hydrated SPARK state from Firestore", project=project, entries=applied)
+        except Exception as exc:
+            logger.warning("Firestore state hydration skipped", error=_redact_str(str(exc)))
+        return
+
     url = settings.spark_state_sync_url
     if not isinstance(url, str) or not _is_safe_http_endpoint(url):
         return
-    from src.utils.deduplication import deduplicator
 
     try:
         async with httpx.AsyncClient(timeout=_CLOUD_SYNC_TIMEOUT) as client:
@@ -65,10 +162,27 @@ async def _hydrate_cloud_state() -> None:
 
 
 async def _sync_cloud_state() -> None:
+    from src.utils.deduplication import deduplicator
+
+    fs_target = _firestore_sync_target()
+    if fs_target is not None:
+        project, doc_id = fs_target
+        try:
+            snapshot = await asyncio.to_thread(deduplicator.export_cloud_snapshot)
+            headers = await asyncio.to_thread(_firestore_headers, project)
+            body = {"fields": {str(k): _to_firestore_value(v) for k, v in snapshot.items()}}
+            async with httpx.AsyncClient(timeout=_CLOUD_SYNC_TIMEOUT) as client:
+                resp = await client.patch(
+                    _firestore_doc_url(project, doc_id), json=body, headers=headers
+                )
+                resp.raise_for_status()
+        except Exception as exc:
+            logger.warning("Firestore state sync failed", error=_redact_str(str(exc)))
+        return
+
     url = settings.spark_state_sync_url
     if not isinstance(url, str) or not _is_safe_http_endpoint(url):
         return
-    from src.utils.deduplication import deduplicator
 
     try:
         snapshot = await asyncio.to_thread(deduplicator.export_cloud_snapshot)

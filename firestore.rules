@@ -31,8 +31,8 @@ service cloud.firestore {
     //   - summary: string (optional, 1..5000 chars)
     //   - chatType: string (optional, 1..50 chars, e.g. 'telegram', 'whatsapp')
     //   - insightType: string (optional, 1..50 chars, e.g. 'summary', 'sentiment')
-    //   - tags: list (optional, max 20 items)
-    //   - metrics: map (optional, max 20 keys)
+    //   - tags: list (optional, max 10 items, each string 1..50 chars)
+    //   - metrics: map (optional, max 10 keys)
     //   - createdAt: timestamp (required, immutable)
     //   - updatedAt: timestamp (optional)
     //   - isPublic: bool (optional)
@@ -49,7 +49,11 @@ service cloud.firestore {
     //   - status: string (optional, 1..50 chars, e.g. 'success', 'failure')
     //   - errorMessage: string (optional, 1..500 chars)
     //   - appVersion: string (optional, 1..50 chars)
-    //   - createdAt: timestamp (optional)
+    //   - createdAt: timestamp (optional, past or present timestamp)
+    //
+    // Collection: /spark_state/{docId}
+    // Document ID: State document key ({docId})
+    // Access: Server-only via IAM/ADC (all client reads and writes denied)
     //
     // ===============================================================
 
@@ -86,7 +90,12 @@ service cloud.firestore {
 
     function isValidUrl(url) {
       return url is string &&
-             (url.matches('^https://.*') || url.matches('^http://.*'));
+             (url.matches('^https://.+') || url.matches('^http://.+'));
+    }
+
+    function isValidPastOrPresentTimestamp(ts) {
+      return ts is timestamp &&
+             ts <= request.time + duration.value(5, 'm');
     }
 
     function isValidOptionalString(field, minLen, maxLen) {
@@ -117,10 +126,28 @@ service cloud.firestore {
               request.resource.data[field].keys().size() <= maxKeys);
     }
 
-    function isValidOptionalList(field, maxSize) {
+    function isValidStringListItem(items, idx, minLen, maxLen) {
+      return items.size() <= idx ||
+             (items[idx] is string &&
+              items[idx].size() >= minLen &&
+              items[idx].size() <= maxLen);
+    }
+
+    function isValidOptionalStringList(field, maxSize, minItemLen, maxItemLen) {
       return !(field in request.resource.data) ||
              (request.resource.data[field] is list &&
-              request.resource.data[field].size() <= maxSize);
+              request.resource.data[field].size() <= maxSize &&
+              maxSize <= 10 &&
+              isValidStringListItem(request.resource.data[field], 0, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 1, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 2, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 3, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 4, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 5, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 6, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 7, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 8, minItemLen, maxItemLen) &&
+              isValidStringListItem(request.resource.data[field], 9, minItemLen, maxItemLen));
     }
 
     // ===============================================================
@@ -131,11 +158,11 @@ service cloud.firestore {
       return hasOnlyAllowedFields(['userId', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt', 'preferences', 'role']) &&
              hasRequiredFields(['userId', 'createdAt']) &&
              data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
-             data.createdAt is timestamp &&
+             isValidPastOrPresentTimestamp(data.createdAt) &&
              isValidOptionalEmail('email') &&
              isValidOptionalString('displayName', 1, 100) &&
              isValidOptionalUrl('photoURL', 500) &&
-             (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+             (!('updatedAt' in data) || isValidPastOrPresentTimestamp(data.updatedAt)) &&
              isValidOptionalMap('preferences', 20) &&
              (!('role' in data) || (data.role is string && data.role == 'user'));
     }
@@ -146,17 +173,17 @@ service cloud.firestore {
              data.authorId is string && data.authorId.size() > 0 && data.authorId.size() <= 128 &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
              data.insight is string && data.insight.size() >= 1 && data.insight.size() <= 50000 &&
-             data.createdAt is timestamp &&
+             isValidPastOrPresentTimestamp(data.createdAt) &&
              isValidOptionalString('id', 1, 128) &&
              isValidOptionalString('insightId', 1, 128) &&
              isValidOptionalString('authorName', 1, 100) &&
              isValidOptionalString('summary', 1, 5000) &&
              isValidOptionalString('chatType', 1, 50) &&
              isValidOptionalString('insightType', 1, 50) &&
-             isValidOptionalList('tags', 10) &&
+             isValidOptionalStringList('tags', 10, 1, 50) &&
              isValidOptionalMap('metrics', 10) &&
              (!('isPublic' in data) || data.isPublic is bool) &&
-             (!('updatedAt' in data) || data.updatedAt is timestamp);
+             (!('updatedAt' in data) || isValidPastOrPresentTimestamp(data.updatedAt));
     }
 
     function isValidTelemetry(data) {
@@ -164,15 +191,14 @@ service cloud.firestore {
              hasRequiredFields(['userId', 'event', 'timestamp']) &&
              data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
              data.event is string && data.event.size() >= 1 && data.event.size() <= 100 &&
-             data.timestamp is timestamp &&
-             data.timestamp <= request.time + duration.value(5, 'm') &&
+             isValidPastOrPresentTimestamp(data.timestamp) &&
              isValidOptionalString('platform', 1, 50) &&
              isValidOptionalString('status', 1, 50) &&
              isValidOptionalString('errorMessage', 1, 500) &&
              isValidOptionalString('appVersion', 1, 50) &&
              (!('sessionDuration' in data) || (data.sessionDuration is number && data.sessionDuration >= 0 && data.sessionDuration <= 86400000)) &&
              isValidOptionalMap('metadata', 20) &&
-             (!('createdAt' in data) || data.createdAt is timestamp);
+             (!('createdAt' in data) || isValidPastOrPresentTimestamp(data.createdAt));
     }
 
     // ===============================================================
@@ -229,6 +255,12 @@ service cloud.firestore {
                        isValidTelemetry(request.resource.data);
 
       allow read, update, delete: if false;
+    }
+
+    // SPARK State:
+    // SPARK daemon state is read/written server-side via IAM/ADC and never exposed to web clients.
+    match /spark_state/{docId} {
+      allow read, write: if false;
     }
 
     // Zero-trust default deny for all other collections and document paths

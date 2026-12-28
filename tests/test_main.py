@@ -73,6 +73,8 @@ def mock_valid_settings():
         s.captcha_onnx_model_path = ""
         s.spark_state_sync_url = None
         s.spark_state_sync_token = None
+        s.spark_firestore_project = None
+        s.spark_firestore_doc = "default"
         s.enable_health_server = False
         s.port = 7860
         s.sentry_dsn = None
@@ -697,12 +699,14 @@ def test_deduplicator_cloud_snapshot_roundtrip_and_max_last_id(tmp_path):
     src_db = MessageDeduplicator(db_path=str(tmp_path / "src_cloud.db"))
     src_db.meta_set("last_startup_notify_ts", "1700000000")
     src_db.meta_set("telegram_bot_update_offset", "42")
+    src_db.meta_set("erp_session_cookies", "SESSION=secret_cookie")
     src_db.update_chat_state(-1001, 500)
     src_db.update_chat_state(-1002, 200)
     src_db.record_failure("src.sync", "TimeoutError", "Timed out once")
 
     snapshot = src_db.export_cloud_snapshot()
     assert snapshot["meta"]["telegram_bot_update_offset"] == "42"
+    assert "erp_session_cookies" not in snapshot["meta"]
     assert len(snapshot["chat_state"]) == 2
     assert len(snapshot["failure_log"]) == 1
 
@@ -775,3 +779,107 @@ async def test_cloud_state_sync_and_hydration_scrub_secrets(mock_valid_settings)
         err_val = call.kwargs.get("error", "")
         assert fake_bot not in err_val
         assert "***" in err_val
+
+
+@pytest.mark.asyncio
+async def test_firestore_state_sync_and_hydration_round_trip(mock_valid_settings, tmp_path):
+    from src.main import _hydrate_cloud_state, _sync_cloud_state
+    from src.utils.deduplication import MessageDeduplicator
+
+    src_db = MessageDeduplicator(db_path=str(tmp_path / "fs_src.db"))
+    src_db.meta_set("telegram_bot_update_offset", "77")
+    src_db.meta_set("erp_session_cookies", "secret")
+    src_db.update_chat_state(-10099, 1234)
+    src_db.record_failure("src.test", "ValueError", "fs test err")
+
+    dst_db = MessageDeduplicator(db_path=str(tmp_path / "fs_dst.db"))
+    mock_valid_settings.spark_firestore_project = "focused-poet-325309"
+    mock_valid_settings.spark_firestore_doc = "spark_doc"
+
+    captured_body: dict = {}
+
+    def _patch(url: str, *, json: dict, headers: dict):
+        assert url.endswith("/databases/(default)/documents/spark_state/spark_doc")
+        assert headers["x-goog-user-project"] == "focused-poet-325309"
+        captured_body.update(json)
+        return MagicMock(status_code=200, raise_for_status=lambda: None)
+
+    def _get(url: str, *, headers: dict):
+        assert headers["Authorization"] == "Bearer fake-adc-token"
+        return MagicMock(
+            status_code=200,
+            json=lambda: captured_body,
+            raise_for_status=lambda: None,
+        )
+
+    with (
+        patch(
+            "src.main._firestore_headers",
+            return_value={
+                "Authorization": "Bearer fake-adc-token",
+                "Content-Type": "application/json",
+                "x-goog-user-project": "focused-poet-325309",
+            },
+        ),
+        patch("src.main.httpx.AsyncClient") as mock_client_cls,
+        patch("src.utils.deduplication.deduplicator", src_db),
+    ):
+        client = AsyncMock()
+        client.patch.side_effect = _patch
+        mock_client_cls.return_value.__aenter__.return_value = client
+        await _sync_cloud_state()
+
+    meta_fields = captured_body["fields"]["meta"]["mapValue"]["fields"]
+    assert meta_fields["telegram_bot_update_offset"] == {"stringValue": "77"}
+    assert "erp_session_cookies" not in meta_fields
+
+    with (
+        patch(
+            "src.main._firestore_headers",
+            return_value={
+                "Authorization": "Bearer fake-adc-token",
+                "Content-Type": "application/json",
+                "x-goog-user-project": "focused-poet-325309",
+            },
+        ),
+        patch("src.main.httpx.AsyncClient") as mock_client_cls,
+        patch("src.utils.deduplication.deduplicator", dst_db),
+    ):
+        client = AsyncMock()
+        client.get.side_effect = _get
+        mock_client_cls.return_value.__aenter__.return_value = client
+        await _hydrate_cloud_state()
+
+    assert dst_db.meta_get("telegram_bot_update_offset") == "77"
+    assert dst_db.get_chat_state(-10099) == 1234
+    assert dst_db.list_recent_failures(limit=5)[0]["message"] == "fs test err"
+
+
+@pytest.mark.asyncio
+async def test_firestore_hydration_handles_404_and_scrubs_errors(mock_valid_settings):
+    from src.main import _hydrate_cloud_state
+
+    mock_valid_settings.spark_firestore_project = "focused-poet-325309"
+    mock_valid_settings.spark_firestore_doc = "default"
+    fake_bot = "bot99112233:SecretFirestore_XYZ"
+
+    with (
+        patch("src.main._firestore_headers", return_value={"Authorization": "Bearer tok"}),
+        patch("src.main.httpx.AsyncClient") as mock_client_cls,
+        patch("src.main.logger.info") as mock_info,
+        patch("src.main.logger.warning") as mock_warn,
+    ):
+        client = AsyncMock()
+        client.get.return_value = MagicMock(status_code=404)
+        mock_client_cls.return_value.__aenter__.return_value = client
+        await _hydrate_cloud_state()
+        mock_info.assert_any_call(
+            "No existing Firestore SPARK snapshot found", project="focused-poet-325309"
+        )
+
+        client.get.side_effect = RuntimeError(f"fs boom {fake_bot}")
+        await _hydrate_cloud_state()
+
+    err_val = mock_warn.call_args.kwargs.get("error", "")
+    assert fake_bot not in err_val
+    assert "***" in err_val

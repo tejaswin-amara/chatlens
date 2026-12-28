@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     enable_health_server: bool = Field(default=False, alias="ENABLE_HEALTH_SERVER")
     spark_state_sync_url: str | None = Field(default=None, alias="SPARK_STATE_SYNC_URL")
     spark_state_sync_token: SecretStr | None = Field(default=None, alias="SPARK_STATE_SYNC_TOKEN")
+    spark_firestore_project: str | None = Field(default=None, alias="SPARK_FIRESTORE_PROJECT")
+    spark_firestore_doc: str = Field(default="default", alias="SPARK_FIRESTORE_DOC")
 
     @property
     def allowed_chat_ids(self) -> list[int]:
